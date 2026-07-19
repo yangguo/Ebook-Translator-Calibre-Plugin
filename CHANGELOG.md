@@ -9,6 +9,13 @@ Added features and fixed bugs as follows:
 5. feat: Improve model-discovery UX with clearer loading, failure, and manual retry states.
 6. fix: Preserve literal personal names in the default translation prompts.
 
+This community release is based on upstream commit `2232a7932ad51060611ae485c7d3fd17016dbef0`.
+It keeps the same plugin identifier, so installing it upgrades or replaces an
+existing Ebook Translator installation and does not install a second plugin.
+
+To install, open Calibre's **Preferences → Plugins → Load plugin from file**,
+select the downloaded ZIP, confirm the installation, and restart Calibre.
+
 ---
 
 ## v2.4.1

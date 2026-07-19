@@ -110,6 +110,11 @@ class ModelWorker(QObject):
             self.finished.emit()
 
 
+def restore_model_fetch_control(control, worker):
+    if not worker.on_working:
+        control.setDisabled(False)
+
+
 def layout_scroll_area(name):
     def decorator(func):
         def scroll_widget(dialog):
@@ -196,7 +201,9 @@ class TranslationSetting(QDialog):
             save_button = self.findChild(QPushButton, 'engine')
             save_button.setDisabled(disabled)
         self.model_worker.start.connect(lambda: disable_button(True))
-        self.model_worker.finished.connect(lambda: disable_button(False))
+        self.model_worker.finished.connect(
+            lambda: restore_model_fetch_control(
+                self.findChild(QPushButton, 'engine'), self.model_worker))
 
         def change_tab_index(index):
             self.config.refresh()
@@ -483,7 +490,8 @@ class TranslationSetting(QDialog):
         self.model_worker.start.connect(
             lambda: engine_group.setDisabled(True))
         self.model_worker.finished.connect(
-            lambda: engine_group.setDisabled(False))
+            lambda: restore_model_fetch_control(
+                engine_group, self.model_worker))
 
         # Using Tip
         self.tip_group = QGroupBox(_('Usage Tip'))
@@ -675,6 +683,8 @@ class TranslationSetting(QDialog):
 
         # Setup genAI model
         def init_ai_models(model=None):
+            if self.model_worker.on_working:
+                return
             if not issubclass(self.current_engine, GenAI):
                 return
             try:

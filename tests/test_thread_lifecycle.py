@@ -2,7 +2,10 @@ import subprocess
 import sys
 import time
 import unittest
+from contextlib import contextmanager
+from importlib.resources import files
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,6 +18,15 @@ from ..components.chatgpt import ChatgptBatchTranslationManager
 from ..components.engine import EngineTester, EngineWorker
 from .. import setting
 from ..setting import TranslationSetting
+
+
+@contextmanager
+def materialized_probe_script(filename):
+    content = files(__package__).joinpath(filename).read_bytes()
+    with TemporaryDirectory(prefix='ebook-translator-qt-probe-') as temp_dir:
+        probe_path = Path(temp_dir) / filename
+        probe_path.write_bytes(content)
+        yield probe_path
 
 
 class RecordingThread:
@@ -52,20 +64,22 @@ class TestDialogThreadOwnership(unittest.TestCase):
                     self.assertNotIn(attribute, dialog_class.__dict__)
 
     def test_late_constructor_failures_do_not_leave_running_threads(self):
-        probe_path = Path.cwd() / 'tests' / 'qt_constructor_probe.py'
-        for dialog_name in ('advanced', 'batch', 'engine', 'setting'):
-            with self.subTest(dialog=dialog_name):
-                result = subprocess.run(
-                    [sys.executable, '-e', str(probe_path), '--', dialog_name],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                output = result.stdout + result.stderr
-                self.assertEqual(0, result.returncode, output)
-                self.assertIn(
-                    'constructor-failure-cleanup-ok:%s' % dialog_name,
-                    output)
+        with materialized_probe_script('qt_constructor_probe.py') as probe_path:
+            for dialog_name in ('advanced', 'batch', 'engine', 'setting'):
+                with self.subTest(dialog=dialog_name):
+                    result = subprocess.run(
+                        [sys.executable, '-e', str(probe_path), '--',
+                         dialog_name],
+                        cwd=probe_path.parent,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    output = result.stdout + result.stderr
+                    self.assertEqual(0, result.returncode, output)
+                    self.assertIn(
+                        'constructor-failure-cleanup-ok:%s' % dialog_name,
+                        output)
 
 
 class TestWorkerExceptionCleanup(unittest.TestCase):
@@ -254,20 +268,22 @@ class TestWorkerExceptionCleanup(unittest.TestCase):
 
 class TestDialogShutdown(unittest.TestCase):
     def test_active_network_close_defers_in_real_qt_threads(self):
-        probe_path = Path.cwd() / 'tests' / 'qt_active_close_probe.py'
-        for dialog_name in ('engine', 'setting'):
-            with self.subTest(dialog=dialog_name):
-                result = subprocess.run(
-                    [sys.executable, '-e', str(probe_path), '--', dialog_name],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                output = result.stdout + result.stderr
-                self.assertEqual(0, result.returncode, output)
-                self.assertIn(
-                    'active-close-cleanup-ok:%s' % dialog_name,
-                    output)
+        with materialized_probe_script('qt_active_close_probe.py') as probe_path:
+            for dialog_name in ('engine', 'setting'):
+                with self.subTest(dialog=dialog_name):
+                    result = subprocess.run(
+                        [sys.executable, '-e', str(probe_path), '--',
+                         dialog_name],
+                        cwd=probe_path.parent,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    output = result.stdout + result.stderr
+                    self.assertEqual(0, result.returncode, output)
+                    self.assertIn(
+                        'active-close-cleanup-ok:%s' % dialog_name,
+                        output)
 
     def test_advanced_dialog_stops_threads_before_done(self):
         events = []
@@ -429,3 +445,22 @@ class TestDialogShutdown(unittest.TestCase):
             ('model', 'wait'),
             ('dialog', 'done', 6),
         ], events)
+
+
+class TestQtProbePortability(unittest.TestCase):
+    def test_probe_suites_do_not_resolve_scripts_from_current_directory(self):
+        probe_cases = (
+            (TestDialogThreadOwnership,
+             'test_late_constructor_failures_do_not_leave_running_threads'),
+            (TestDialogShutdown,
+             'test_active_network_close_defers_in_real_qt_threads'),
+        )
+        for case_class, method_name in probe_cases:
+            with self.subTest(method=method_name), TemporaryDirectory() \
+                    as unrelated_dir, patch.object(
+                        Path, 'cwd', return_value=Path(unrelated_dir)):
+                result = unittest.TestResult()
+                case_class(method_name).run(result)
+
+            self.assertEqual([], result.failures)
+            self.assertEqual([], result.errors)

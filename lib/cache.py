@@ -255,10 +255,11 @@ def _remove_created_staging(path, identity):
 
 def _copy_cache_database_atomically(source, destination):
     destination_dir = os.path.dirname(destination)
-    staging = destination + '.migrating'
-    source_descriptor = None
+    staging = None
     staging_descriptor = None
     staging_identity = None
+    source_connection = None
+    staging_connection = None
     try:
         if destination_dir:
             os.makedirs(destination_dir, exist_ok=True)
@@ -267,27 +268,30 @@ def _copy_cache_database_atomically(source, destination):
                     or stat.S_ISLNK(directory_metadata.st_mode)):
                 return False
 
-        source_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-        source_descriptor = os.open(source, source_flags)
-        if not stat.S_ISREG(os.fstat(source_descriptor).st_mode):
+        try:
+            os.lstat(destination)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        else:
             return False
 
-        staging_flags = (
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL
-            | getattr(os, 'O_NOFOLLOW', 0))
-        staging_descriptor = os.open(staging, staging_flags, 0o600)
+        staging_descriptor, staging = tempfile.mkstemp(
+            prefix=os.path.basename(destination) + '.migrating.',
+            dir=destination_dir or '.')
         staging_metadata = os.fstat(staging_descriptor)
+        if not stat.S_ISREG(staging_metadata.st_mode):
+            return False
         staging_identity = (
             staging_metadata.st_dev, staging_metadata.st_ino)
 
-        source_stream = os.fdopen(source_descriptor, 'rb')
-        source_descriptor = None
-        staging_stream = os.fdopen(staging_descriptor, 'wb')
-        staging_descriptor = None
-        with source_stream, staging_stream:
-            shutil.copyfileobj(source_stream, staging_stream)
-            staging_stream.flush()
-            os.fsync(staging_stream.fileno())
+        source_connection = _read_only_cache_database(source)
+        staging_connection = sqlite3.connect(staging)
+        source_connection.backup(staging_connection)
+        staging_connection.close()
+        staging_connection = None
+        os.fsync(staging_descriptor)
 
         if not _same_regular_file(staging, staging_identity):
             return False
@@ -309,11 +313,13 @@ def _copy_cache_database_atomically(source, destination):
     except (OSError, sqlite3.DatabaseError):
         return False
     finally:
-        if source_descriptor is not None:
-            os.close(source_descriptor)
+        if source_connection is not None:
+            source_connection.close()
+        if staging_connection is not None:
+            staging_connection.close()
         if staging_descriptor is not None:
             os.close(staging_descriptor)
-        if staging_identity is not None:
+        if staging is not None and staging_identity is not None:
             _remove_created_staging(staging, staging_identity)
 
 

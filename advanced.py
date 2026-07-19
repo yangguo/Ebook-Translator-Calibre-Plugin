@@ -462,22 +462,7 @@ class AdvancedTranslation(QDialog):
             lambda text, error: self.errors_text.appendPlainText(text)
             if error else self.logging_text.appendPlainText(text))
 
-        def working_finished():
-            if self.translate_all and not self.trans_worker.cancel_request() \
-                    and not self.trans_worker.token_limit_reached:
-                failures = len(self.table.get_selected_paragraphs(True, True))
-                if failures > 0:
-                    message = _(
-                        'Failed to translate {} paragraph(s), '
-                        'Would you like to retry?')
-                    if self.alert.ask(message.format(failures)) == 'yes':
-                        self.translate_all_paragraphs()
-                        return
-                else:
-                    self.alert.pop(_('Translation completed.'))
-            self.trans_worker.set_canceled(False)
-            self.translate_all = False
-        self.trans_worker.finished.connect(working_finished)
+        self.trans_worker.finished.connect(self._handle_translation_finished)
 
         # self.trans_worker.error.connect(
         #     lambda title, reason, detail: self.error.show_error(
@@ -505,6 +490,22 @@ class AdvancedTranslation(QDialog):
         self.trans_thread.start()
         self.preparation_thread.start()
         self.preparation_worker.start.emit()
+
+    def _handle_translation_finished(self):
+        if self.translate_all and not self.trans_worker.cancel_request() \
+                and not self.trans_worker.token_limit_reached:
+            failures = len(self.table.get_selected_paragraphs(True, True))
+            if failures > 0:
+                message = _(
+                    'Failed to translate {} paragraph(s), '
+                    'Would you like to retry?')
+                if self.alert.ask(message.format(failures)) == 'yes':
+                    self.translate_all_paragraphs()
+                    return
+            else:
+                self.alert.pop(_('Translation completed.'))
+        self.trans_worker.set_canceled(False)
+        self.translate_all = False
 
     def layout_progress(self):
         widget = QWidget()

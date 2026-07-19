@@ -29,8 +29,6 @@ class Handler:
                 await asyncio.get_running_loop().run_in_executor(
                     None, self.translate_paragraph, paragraph)
                 paragraph.error = None
-                if self.queue.qsize() > 0 and not paragraph.is_cache:
-                    await asyncio.sleep(self.request_interval)
                 self.done_queue.put_nowait(paragraph)
                 self.queue.task_done()
                 if self.should_stop():
@@ -38,6 +36,8 @@ class Handler:
                     await self.done_queue.join()
                     await self.cancel_pending_tasks()
                     break
+                if self.queue.qsize() > 0 and not paragraph.is_cache:
+                    await asyncio.sleep(self.request_interval)
             except TranslationCanceled:
                 if self.should_stop():
                     # The current paragraph did not complete, even if it was

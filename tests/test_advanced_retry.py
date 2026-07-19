@@ -1,0 +1,54 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from ..advanced import AdvancedTranslation
+
+
+class TestAdvancedRetryBehavior(unittest.TestCase):
+    def make_dialog(self, token_limit_reached, failures, answer='yes'):
+        trans_worker = SimpleNamespace(
+            token_limit_reached=token_limit_reached,
+            cancel_request=Mock(return_value=False),
+            set_canceled=Mock(),
+        )
+        alert = Mock()
+        alert.ask.return_value = answer
+        table = Mock()
+        table.get_selected_paragraphs.return_value = [object()] * failures
+        return SimpleNamespace(
+            translate_all=True,
+            trans_worker=trans_worker,
+            table=table,
+            alert=alert,
+            translate_all_paragraphs=Mock(),
+        )
+
+    def finish_translation(self, dialog):
+        self.assertTrue(
+            hasattr(AdvancedTranslation, '_handle_translation_finished'),
+            'Advanced retry completion must be behavior-testable')
+        AdvancedTranslation._handle_translation_finished(dialog)
+
+    def test_token_limit_suppresses_failure_alert_and_requeue(self):
+        dialog = self.make_dialog(token_limit_reached=True, failures=2)
+
+        self.finish_translation(dialog)
+
+        dialog.table.get_selected_paragraphs.assert_not_called()
+        dialog.alert.ask.assert_not_called()
+        dialog.translate_all_paragraphs.assert_not_called()
+        dialog.trans_worker.set_canceled.assert_called_once_with(False)
+        self.assertFalse(dialog.translate_all)
+
+    def test_normal_failure_alert_requeues_when_user_accepts(self):
+        dialog = self.make_dialog(token_limit_reached=False, failures=2)
+
+        self.finish_translation(dialog)
+
+        dialog.table.get_selected_paragraphs.assert_called_once_with(True, True)
+        dialog.alert.ask.assert_called_once()
+        self.assertIn('2', dialog.alert.ask.call_args.args[0])
+        dialog.translate_all_paragraphs.assert_called_once_with()
+        dialog.trans_worker.set_canceled.assert_not_called()
+        self.assertTrue(dialog.translate_all)

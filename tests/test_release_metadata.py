@@ -4,16 +4,47 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 
 def repository_root():
-    return Path(subprocess.run(
-        ['git', 'rev-parse', '--show-toplevel'],
-        cwd=Path.cwd(),
-        check=True,
+    try:
+        result = subprocess.run(
+            ['git', 'rev-parse', '--show-toplevel'],
+            cwd=Path.cwd(),
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    root = Path(result.stdout.strip())
+    markers = (
+        root / '__init__.py',
+        root / 'CHANGELOG.md',
+        root / '.gitattributes',
+        root / '.github/workflows/stable-release.yml',
+        root / 'tests/test_release_metadata.py',
+    )
+    if not all(path.is_file() for path in markers):
+        return None
+    try:
+        plugin_source = (root / '__init__.py').read_text(encoding='utf-8')
+    except OSError:
+        return None
+    if "identifier = 'ebook-translator'" not in plugin_source:
+        return None
+    tracked = subprocess.run(
+        ['git', 'ls-files', '--error-unmatch',
+         'tests/test_release_metadata.py'],
+        cwd=root,
+        check=False,
         capture_output=True,
         text=True,
-    ).stdout.strip())
+    )
+    return root if tracked.returncode == 0 else None
 
 
 ROOT = repository_root()
@@ -38,6 +69,8 @@ ARCHIVE_ESSENTIAL_FILES = {
 }
 
 
+@unittest.skipUnless(
+    ROOT is not None, 'requires the Ebook Translator source repository')
 class TestReleaseMetadata(unittest.TestCase):
     def test_plugin_version_is_community_release_version(self):
         module = ast.parse((ROOT / '__init__.py').read_text(encoding='utf-8'))
@@ -64,6 +97,21 @@ class TestReleaseMetadata(unittest.TestCase):
         self.assertIn('            *.zip.sha256', workflow)
         self.assertNotIn("            '*.zip'", workflow)
         self.assertNotIn("            '*.zip.sha256'", workflow)
+
+    def test_v250_release_notes_include_upgrade_and_installation_contract(self):
+        changelog = (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
+        release_notes = changelog.split('\n---\n', 1)[0]
+        required_text = (
+            '2232a7932ad51060611ae485c7d3fd17016dbef0',
+            'same plugin identifier',
+            'upgrades or replaces',
+            'does not install a second plugin',
+            'Load plugin from file',
+            'restart Calibre',
+        )
+
+        self.assertEqual(
+            [], [text for text in required_text if text not in release_notes])
 
     def test_head_archive_excludes_internal_release_inputs(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -111,3 +159,25 @@ class TestReleaseMetadata(unittest.TestCase):
             [f'{path}: export-ignore: set' for path in tracked_docs],
             attributes,
         )
+
+
+class TestRepositoryDiscovery(unittest.TestCase):
+    def test_unrelated_git_checkout_is_not_selected_as_plugin_repository(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            unrelated = Path(temp_dir)
+            subprocess.run(
+                ['git', 'init', '--quiet'], cwd=unrelated, check=True)
+            with patch.object(Path, 'cwd', return_value=unrelated):
+                discovered = repository_root()
+
+        self.assertIsNone(discovered)
+
+    def test_non_repository_location_returns_none_without_error(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch.object(Path, 'cwd', return_value=Path(temp_dir)):
+                try:
+                    discovered = repository_root()
+                except subprocess.CalledProcessError:
+                    discovered = 'repository lookup raised an exception'
+
+        self.assertIsNone(discovered)

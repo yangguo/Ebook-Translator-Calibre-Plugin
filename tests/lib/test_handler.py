@@ -1,4 +1,5 @@
 import inspect
+import time
 import unittest
 from unittest.mock import Mock
 
@@ -42,6 +43,28 @@ class TestHandlerStopCondition(unittest.TestCase):
         handler.handle()
 
         self.assertFalse(handler.stopped_early)
+
+    def test_stop_condition_is_checked_before_nonzero_request_interval(self):
+        paragraphs = [Mock(name='first'), Mock(name='second')]
+        translated = []
+        processed = []
+
+        def translate(paragraph):
+            translated.append(paragraph)
+            paragraph.is_cache = False
+
+        handler = Handler(
+            paragraphs, 1, translate, processed.append, 0.5,
+            should_stop=lambda: len(translated) == 1)
+
+        started = time.monotonic()
+        handler.handle()
+        elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 0.25)
+        self.assertEqual([paragraphs[0]], translated)
+        self.assertEqual([paragraphs[0]], processed)
+        self.assertTrue(handler.stopped_early)
 
     def test_exception_stops_pending_items_when_condition_is_reached(self):
         paragraphs = [Mock(name='first'), Mock(name='second')]

@@ -1,5 +1,7 @@
 import unittest
+from types import SimpleNamespace
 
+from .. import setting
 from ..setting import EngineConfigBindings
 
 
@@ -37,6 +39,14 @@ class FakeEngine:
         self.config = {}
 
 
+class FakeControl:
+    def __init__(self, disabled):
+        self.disabled = disabled
+
+    def setDisabled(self, disabled):
+        self.disabled = disabled
+
+
 class TestEngineSettingBindings(unittest.TestCase):
     def test_switching_engines_keeps_request_settings_isolated(self):
         engine_a = FakeEngine()
@@ -55,3 +65,20 @@ class TestEngineSettingBindings(unittest.TestCase):
         self.assertEqual({'token_limit': 12}, engine_a.config)
         self.assertEqual({'token_limit': 33}, engine_b.config)
         self.assertEqual(1, len(token_limit.valueChanged.handlers))
+
+
+class TestModelFetchControls(unittest.TestCase):
+    def test_overlapping_completion_restores_control_only_after_queue_is_idle(
+            self):
+        self.assertTrue(
+            hasattr(setting, 'restore_model_fetch_control'),
+            'model fetch completion must use an idle-aware UI transition')
+        control = FakeControl(disabled=True)
+        worker = SimpleNamespace(on_working=True)
+
+        setting.restore_model_fetch_control(control, worker)
+
+        self.assertTrue(control.disabled)
+        worker.on_working = False
+        setting.restore_model_fetch_control(control, worker)
+        self.assertFalse(control.disabled)

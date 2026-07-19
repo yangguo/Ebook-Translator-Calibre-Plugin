@@ -763,6 +763,32 @@ class TestTranslation(unittest.TestCase):
 
 
 class TestGetTranslation(unittest.TestCase):
+    def build_translation_with_limits(
+            self, primary_free, primary_limit, fallback_free, fallback_limit):
+        config = Mock()
+        config.get.side_effect = lambda key: {
+            'fallback_engine': 'Fallback',
+            'fallback_refusal_keywords': [],
+            'glossary_enabled': False,
+            'log_translation': False,
+        }.get(key)
+        primary = Mock(placeholder=Base.placeholder)
+        primary.name = 'Primary'
+        primary.source_lang = 'English'
+        primary.target_lang = 'Chinese'
+        primary.free = primary_free
+        primary.token_limit = primary_limit
+        fallback = Mock()
+        fallback.name = 'Fallback'
+        fallback.free = fallback_free
+        fallback.token_limit = fallback_limit
+
+        with patch(f'{module_name}.get_config', return_value=config), \
+                patch(f'{module_name}.get_engine_class'), \
+                patch(f'{module_name}.get_translator', return_value=fallback):
+            translation = get_translation(primary)
+        return translation, primary, fallback
+
     @patch(f'{module_name}.get_config')
     def test_custom_engine_classes_keep_independent_configuration(
             self, mock_get_config):
@@ -800,9 +826,12 @@ class TestGetTranslation(unittest.TestCase):
         primary.name = 'Primary'
         primary.source_lang = 'English'
         primary.target_lang = 'Chinese'
+        primary.free = False
         primary.token_limit = 0
         fallback_class = Mock()
         fallback = Mock()
+        fallback.free = False
+        fallback.token_limit = 0
         mock_get_engine_class.return_value = fallback_class
         mock_get_translator.return_value = fallback
 
@@ -816,6 +845,54 @@ class TestGetTranslation(unittest.TestCase):
         self.assertEqual(
             ['cannot translate', '无法翻译'],
             translation.refusal_keywords)
+
+    def test_factory_uses_paid_fallback_limit_for_free_primary(self):
+        translation, _, _ = self.build_translation_with_limits(
+            primary_free=True, primary_limit=0,
+            fallback_free=False, fallback_limit=120)
+
+        self.assertEqual(120, translation.token_limit)
+
+    def test_factory_uses_paid_primary_limit_for_free_fallback(self):
+        translation, _, _ = self.build_translation_with_limits(
+            primary_free=False, primary_limit=220,
+            fallback_free=True, fallback_limit=0)
+
+        self.assertEqual(220, translation.token_limit)
+
+    def test_factory_uses_minimum_positive_limit_when_both_are_paid(self):
+        translation, _, _ = self.build_translation_with_limits(
+            primary_free=False, primary_limit=300,
+            fallback_free=False, fallback_limit=125)
+
+        self.assertEqual(125, translation.token_limit)
+
+    def test_factory_ignores_unlimited_paid_participant(self):
+        translation, _, _ = self.build_translation_with_limits(
+            primary_free=False, primary_limit=0,
+            fallback_free=False, fallback_limit=125)
+
+        self.assertEqual(125, translation.token_limit)
+
+    def test_factory_is_unlimited_when_all_paid_participants_are_unlimited(self):
+        translation, _, _ = self.build_translation_with_limits(
+            primary_free=False, primary_limit=0,
+            fallback_free=False, fallback_limit=0)
+
+        self.assertEqual(0, translation.token_limit)
+
+    def test_paid_fallback_usage_reaches_limit_for_free_primary(self):
+        translation, _, fallback = self.build_translation_with_limits(
+            primary_free=True, primary_limit=0,
+            fallback_free=False, fallback_limit=10)
+        fallback.consume_token_usage.return_value = SimpleNamespace(
+            input_tokens=6, output_tokens=5, total_tokens=11,
+            estimated=False)
+
+        translation.record_token_usage(fallback, 'source', 'translation')
+
+        self.assertEqual(10, translation.token_limit)
+        self.assertTrue(translation.token_usage['reached'])
 
     @patch(f'{module_name}.get_translator')
     @patch(f'{module_name}.get_engine_class')

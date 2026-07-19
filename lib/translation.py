@@ -447,6 +447,20 @@ def get_translator(engine_class=None):
     return translator
 
 
+def effective_token_limit(*engines):
+    limits = []
+    for engine in engines:
+        if engine is None or getattr(engine, 'free', False) is True:
+            continue
+        try:
+            limit = int(getattr(engine, 'token_limit', 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if limit > 0:
+            limits.append(limit)
+    return min(limits) if limits else 0
+
+
 def get_translation(translator, log=None):
     config = get_config()
     glossary = Glossary(translator.placeholder)
@@ -462,7 +476,7 @@ def get_translation(translator, log=None):
     translation = Translation(
         translator, glossary, fallback_translator,
         config.get('fallback_refusal_keywords') or [],
-        getattr(translator, 'token_limit', 0))
+        effective_token_limit(translator, fallback_translator))
     if config.get('log_translation'):
         translation.set_logging(log)
     return translation

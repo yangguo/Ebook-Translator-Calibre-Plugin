@@ -467,11 +467,9 @@ class TestCacheStorage(unittest.TestCase):
             stable_root = os.path.join(temp_dir, 'stable')
             source = os.path.join(legacy_root, 'cache', 'book.db')
             destination = os.path.join(stable_root, 'cache', 'book.db')
-            staging = destination + '.migrating'
             create_cache_database(
                 source, [cache_row(1, 'legacy-md5', 'Legacy translation')])
             source_before = read_file_bytes(source)
-            os.makedirs(staging)
             values = {
                 'cache_path': legacy_root,
                 'cache_migration_version': 0,
@@ -479,6 +477,14 @@ class TestCacheStorage(unittest.TestCase):
             config = Mock()
             config.get.side_effect = values.get
             config.save.side_effect = lambda **kwargs: values.update(kwargs)
+            copy_database = cache_module._copy_cache_database_atomically
+            copy_attempts = [0]
+
+            def fail_first_copy(source_path, destination_path):
+                copy_attempts[0] += 1
+                if copy_attempts[0] == 1:
+                    return False
+                return copy_database(source_path, destination_path)
 
             with patch.object(
                     cache_module.tempfile, 'gettempdir',
@@ -487,12 +493,14 @@ class TestCacheStorage(unittest.TestCase):
                         cache_module, 'get_config', return_value=config), \
                     patch.object(
                         cache_module, 'default_cache_path',
-                        return_value=stable_root):
+                        return_value=stable_root), \
+                    patch.object(
+                        cache_module, '_copy_cache_database_atomically',
+                        side_effect=fail_first_copy):
                 first = cache_module.custom_cache_path()
                 self.assertEqual(0, values['cache_migration_version'])
                 self.assertEqual(legacy_root, values['cache_path'])
                 self.assertFalse(os.path.exists(destination))
-                os.rename(staging, staging + '.kept')
                 second = cache_module.custom_cache_path()
                 third = cache_module.custom_cache_path()
 
@@ -504,7 +512,7 @@ class TestCacheStorage(unittest.TestCase):
             config.save.assert_called_once_with(
                 cache_path=stable_root, cache_migration_version=1)
             self.assertEqual(source_before, read_file_bytes(source))
-            self.assertTrue(os.path.isdir(staging + '.kept'))
+            self.assertEqual(2, copy_attempts[0])
             self.assertTrue(os.path.exists(destination))
 
     def test_locked_database_retries_then_migrates_with_invalid_controls(self):
@@ -745,10 +753,43 @@ class TestCacheDatabaseMigration(unittest.TestCase):
         self.assertTrue(migrated)
         self.assertEqual(
             read_cache_database(source), read_cache_database(destination))
-        mocked.assert_called_once_with(destination + '.migrating', destination)
-        self.assertFalse(os.path.exists(destination + '.migrating'))
+        mocked.assert_called_once()
+        staging, installed_destination = mocked.call_args.args
+        self.assertEqual(destination, installed_destination)
+        self.assertTrue(staging.startswith(destination + '.migrating.'))
+        self.assertNotEqual(destination + '.migrating', staging)
+        self.assertFalse(os.path.lexists(staging))
 
-    def test_staging_symlink_is_rejected_without_touching_its_target(self):
+    def test_absent_destination_backup_includes_committed_wal_rows(self):
+        source = self.source_path()
+        destination = self.destination_path()
+        create_cache_database(source)
+        writer = sqlite3.connect(source)
+        try:
+            journal_mode = writer.execute(
+                'PRAGMA journal_mode=WAL').fetchone()[0]
+            self.assertEqual('wal', journal_mode.casefold())
+            writer.execute(
+                'INSERT INTO cache VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                cache_row(1, 'wal-md5', 'Committed WAL translation',
+                          'WAL engine', 'Chinese'))
+            writer.execute(
+                'INSERT INTO info VALUES (?, ?)', ('title', 'WAL book'))
+            writer.commit()
+            self.assertTrue(os.path.exists(source + '-wal'))
+
+            migrated = cache_module._merge_cache_database(
+                source, destination)
+
+            self.assertTrue(migrated)
+            rows, info = read_cache_database(destination)
+            self.assertEqual(1, len(rows))
+            self.assertEqual('Committed WAL translation', rows[0][7])
+            self.assertEqual([('title', 'WAL book')], info)
+        finally:
+            writer.close()
+
+    def test_stale_staging_symlink_is_preserved_without_blocking_copy(self):
         source = self.source_path()
         destination = self.destination_path()
         staging = destination + '.migrating'
@@ -764,11 +805,12 @@ class TestCacheDatabaseMigration(unittest.TestCase):
 
         migrated = cache_module._merge_cache_database(source, destination)
 
-        self.assertIs(False, migrated)
+        self.assertIs(True, migrated)
         self.assertEqual(source_before, read_file_bytes(source))
         self.assertEqual(sentinel_before, read_file_bytes(sentinel))
         self.assertTrue(os.path.islink(staging))
-        self.assertFalse(os.path.lexists(destination))
+        self.assertEqual(
+            'Legacy translation', read_cache_database(destination)[0][0][7])
 
     def test_destination_symlink_is_rejected_without_touching_its_target(self):
         source = self.source_path()
@@ -793,7 +835,7 @@ class TestCacheDatabaseMigration(unittest.TestCase):
         self.assertEqual(external_before, read_file_bytes(external))
         self.assertTrue(os.path.islink(destination))
 
-    def test_stale_regular_staging_file_is_preserved_and_blocks_copy(self):
+    def test_stale_regular_staging_file_is_preserved_without_blocking_copy(self):
         source = self.source_path()
         destination = self.destination_path()
         staging = destination + '.migrating'
@@ -807,10 +849,11 @@ class TestCacheDatabaseMigration(unittest.TestCase):
 
         migrated = cache_module._merge_cache_database(source, destination)
 
-        self.assertIs(False, migrated)
+        self.assertIs(True, migrated)
         self.assertEqual(source_before, read_file_bytes(source))
         self.assertEqual(staging_before, read_file_bytes(staging))
-        self.assertFalse(os.path.lexists(destination))
+        self.assertEqual(
+            'Legacy translation', read_cache_database(destination)[0][0][7])
 
     def test_stale_staging_directory_is_preserved_without_recursive_changes(
             self):
@@ -824,10 +867,11 @@ class TestCacheDatabaseMigration(unittest.TestCase):
 
         migrated = cache_module._merge_cache_database(source, destination)
 
-        self.assertIs(False, migrated)
+        self.assertIs(True, migrated)
         self.assertEqual(source_before, read_file_bytes(source))
         self.assertEqual([], os.listdir(staging))
-        self.assertFalse(os.path.lexists(destination))
+        self.assertEqual(
+            'Legacy translation', read_cache_database(destination)[0][0][7])
 
     def test_existing_non_empty_translation_is_never_overwritten(self):
         self.assertTrue(hasattr(cache_module, '_merge_cache_database'))
