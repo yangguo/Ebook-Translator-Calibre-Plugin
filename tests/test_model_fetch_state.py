@@ -23,3 +23,11 @@ class TestModelFetchState(unittest.TestCase):
         state.begin(manual=False)
 
         self.assertFalse(state.finish(success=False))
+
+    def test_overlapping_fetches_keep_manual_failure_visible(self):
+        state = ModelFetchState()
+        state.begin(manual=True)
+        state.begin(manual=False)
+
+        self.assertTrue(state.finish(success=False))
+        self.assertFalse(state.finish(success=False))

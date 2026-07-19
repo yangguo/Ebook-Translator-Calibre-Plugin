@@ -30,15 +30,14 @@ load_translations()  # type: ignore
 
 class ModelFetchState:
     def __init__(self):
-        self.manual = False
+        self.requests = []
 
     def begin(self, manual=False):
-        self.manual = manual
+        self.requests.append(manual)
 
     def finish(self, success):
-        show_error = not success and self.manual
-        self.manual = False
-        return show_error
+        manual = self.requests.pop(0)
+        return not success and manual
 
 
 class ModelWorker(QObject):
