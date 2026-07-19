@@ -28,6 +28,14 @@ EXPORT_IGNORED_PATTERNS = {
 }
 ARCHIVE_EXCLUDED_PREFIXES = tuple(
     pattern.removesuffix('**') for pattern in EXPORT_IGNORED_PATTERNS)
+ARCHIVE_ESSENTIAL_FILES = {
+    '__init__.py',
+    'LICENSE',
+    'README.md',
+    'ui.py',
+    'cache.py',
+    'lib/cache.py',
+}
 
 
 class TestReleaseMetadata(unittest.TestCase):
@@ -68,11 +76,15 @@ class TestReleaseMetadata(unittest.TestCase):
             with zipfile.ZipFile(archive) as artifact:
                 names = set(artifact.namelist())
 
-        self.assertTrue(
-            {'__init__.py', 'ui.py', 'LICENSE', 'README.md'} <= names)
-        self.assertTrue({'cache.py', 'lib/cache.py'} & names)
+        self.assertTrue(ARCHIVE_ESSENTIAL_FILES <= names)
         for prefix in ARCHIVE_EXCLUDED_PREFIXES:
             self.assertFalse(any(name.startswith(prefix) for name in names))
+
+    def test_archive_essential_contract_rejects_missing_cache_modules(self):
+        for missing in ('cache.py', 'lib/cache.py'):
+            synthetic_manifest = ARCHIVE_ESSENTIAL_FILES - {missing}
+            self.assertFalse(
+                ARCHIVE_ESSENTIAL_FILES <= synthetic_manifest, missing)
 
     def test_export_ignore_rules_cover_release_only_paths(self):
         rules = set((ROOT / '.gitattributes').read_text(
