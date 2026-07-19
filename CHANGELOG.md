@@ -1,3 +1,16 @@
+## v2.5.0
+
+Added features and fixed bugs as follows:
+
+1. feat: Add fallback translation engines so eligible requests can continue when a primary engine fails.
+2. feat: Track token usage and support configurable soft limits for supported engines.
+3. fix: Recover interrupted caches and migrate stable cache data; legacy cache files are retained during migration.
+4. fix: Harden Qt worker and window lifecycle handling to prevent stale callbacks and shutdown errors.
+5. feat: Improve model-discovery UX with clearer loading, failure, and manual retry states.
+6. fix: Preserve literal personal names in the default translation prompts.
+
+---
+
 ## v2.4.1
 
 Added features and fixed bugs as follows:
