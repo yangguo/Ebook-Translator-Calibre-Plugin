@@ -17,6 +17,17 @@ def repository_root():
 
 
 ROOT = repository_root()
+EXPORT_IGNORED_PATTERNS = {
+    '.superpowers/**',
+    'docs/superpowers/**',
+    'standalone/**',
+    'experiments/**',
+    'experimental/**',
+    'prototypes/**',
+    'scratch/**',
+}
+ARCHIVE_EXCLUDED_PREFIXES = tuple(
+    pattern.removesuffix('**') for pattern in EXPORT_IGNORED_PATTERNS)
 
 
 class TestReleaseMetadata(unittest.TestCase):
@@ -40,7 +51,11 @@ class TestReleaseMetadata(unittest.TestCase):
         self.assertIn(
             'git archive --format=zip --output="$file_name" HEAD', workflow)
         self.assertIn('sha256sum "$file_name" > "$file_name.sha256"', workflow)
-        self.assertIn("'*.zip.sha256'", workflow)
+        self.assertIn('fail_on_unmatched_files: true', workflow)
+        self.assertIn('            *.zip', workflow)
+        self.assertIn('            *.zip.sha256', workflow)
+        self.assertNotIn("            '*.zip'", workflow)
+        self.assertNotIn("            '*.zip.sha256'", workflow)
 
     def test_head_archive_excludes_internal_release_inputs(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -53,8 +68,34 @@ class TestReleaseMetadata(unittest.TestCase):
             with zipfile.ZipFile(archive) as artifact:
                 names = set(artifact.namelist())
 
-        self.assertIn('__init__.py', names)
-        self.assertIn('LICENSE', names)
-        self.assertFalse(any(name.startswith('standalone/') for name in names))
-        self.assertFalse(any(name.startswith('docs/superpowers/') for name in names))
-        self.assertFalse(any(name.startswith('.superpowers/') for name in names))
+        self.assertTrue(
+            {'__init__.py', 'ui.py', 'LICENSE', 'README.md'} <= names)
+        self.assertTrue({'cache.py', 'lib/cache.py'} & names)
+        for prefix in ARCHIVE_EXCLUDED_PREFIXES:
+            self.assertFalse(any(name.startswith(prefix) for name in names))
+
+    def test_export_ignore_rules_cover_release_only_paths(self):
+        rules = set((ROOT / '.gitattributes').read_text(
+            encoding='utf-8').splitlines())
+        for pattern in EXPORT_IGNORED_PATTERNS:
+            self.assertIn(f'{pattern} export-ignore', rules)
+
+        tracked_docs = subprocess.run(
+            ['git', 'ls-files', 'docs/superpowers'],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        self.assertTrue(tracked_docs)
+        attributes = subprocess.run(
+            ['git', 'check-attr', 'export-ignore', '--', *tracked_docs],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        self.assertEqual(
+            [f'{path}: export-ignore: set' for path in tracked_docs],
+            attributes,
+        )

@@ -1,8 +1,8 @@
 # Keep public design history in the repository without bundling it into the plugin ZIP.
-.superpowers/ export-ignore
-docs/superpowers/ export-ignore
-standalone/ export-ignore
-experiments/ export-ignore
-experimental/ export-ignore
-prototypes/ export-ignore
-scratch/ export-ignore
+.superpowers/** export-ignore
+docs/superpowers/** export-ignore
+standalone/** export-ignore
+experiments/** export-ignore
+experimental/** export-ignore
+prototypes/** export-ignore
+scratch/** export-ignore
