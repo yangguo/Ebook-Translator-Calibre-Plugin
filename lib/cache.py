@@ -97,7 +97,7 @@ def _is_legacy_cache_path(path):
     return normalized == legacy
 
 
-def discover_legacy_cache_roots(configured_path=None):
+def _discover_legacy_cache_roots_status(configured_path=None):
     candidates = []
     if configured_path and _is_legacy_cache_path(configured_path):
         candidates.append(configured_path)
@@ -105,19 +105,29 @@ def discover_legacy_cache_roots(configured_path=None):
 
     roots = []
     seen = set()
+    completed = True
     for candidate in candidates:
         normalized = os.path.normpath(os.path.abspath(candidate))
         identity = os.path.normcase(normalized)
-        try:
-            metadata = os.lstat(normalized)
-        except OSError:
-            continue
-        if (identity in seen or not stat.S_ISDIR(metadata.st_mode)
-                or stat.S_ISLNK(metadata.st_mode)):
+        if identity in seen:
             continue
         seen.add(identity)
+        try:
+            metadata = os.lstat(normalized)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            completed = False
+            continue
+        if (not stat.S_ISDIR(metadata.st_mode)
+                or stat.S_ISLNK(metadata.st_mode)):
+            continue
         roots.append(normalized)
-    return roots
+    return completed, roots
+
+
+def discover_legacy_cache_roots(configured_path=None):
+    return _discover_legacy_cache_roots_status(configured_path)[1]
 
 
 def _read_only_cache_database(path):
@@ -162,6 +172,16 @@ def _sqlite_error_status(error):
             getattr(sqlite3, 'SQLITE_NOTADB', 26),
         }
         if primary_code in invalid_codes:
+            return CACHE_DATABASE_INVALID
+        return CACHE_DATABASE_ERROR
+
+    if isinstance(error, sqlite3.OperationalError):
+        return CACHE_DATABASE_ERROR
+    if isinstance(error, sqlite3.DatabaseError):
+        message = str(error).strip().casefold()
+        if message in {
+                'file is not a database',
+                'database disk image is malformed'}:
             return CACHE_DATABASE_INVALID
     return CACHE_DATABASE_ERROR
 
@@ -389,14 +409,14 @@ def _legacy_cache_database_paths(root):
 
 
 def migrate_legacy_caches(destination_root, legacy_roots=None):
-    roots = (
-        discover_legacy_cache_roots()
-        if legacy_roots is None else legacy_roots)
+    if legacy_roots is None:
+        completed, roots = _discover_legacy_cache_roots_status()
+    else:
+        completed, roots = True, legacy_roots
     destination_cache = os.path.join(destination_root, 'cache')
     destination_identity = os.path.normcase(
         os.path.realpath(os.path.abspath(destination_root)))
     seen = set()
-    completed = True
     for root in roots:
         root_identity = os.path.normcase(
             os.path.realpath(os.path.abspath(root)))
@@ -433,9 +453,7 @@ def custom_cache_path():
 
     stable_path = default_cache_path()
     if migration_version < CACHE_MIGRATION_VERSION:
-        legacy_roots = discover_legacy_cache_roots(path)
-        migration_completed = migrate_legacy_caches(
-            stable_path, legacy_roots)
+        migration_completed = migrate_legacy_caches(stable_path)
         if migration_completed:
             config.save(
                 cache_path=stable_path,

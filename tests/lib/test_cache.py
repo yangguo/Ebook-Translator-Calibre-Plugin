@@ -268,6 +268,93 @@ class TestCacheStorage(unittest.TestCase):
 
             self.assertEqual([legacy_root], roots)
 
+    def test_legacy_root_lstat_failure_retries_then_migrates(self):
+        with TemporaryDirectory() as temp_dir:
+            temp_root = os.path.join(temp_dir, 'actual-temp')
+            legacy_root = os.path.join(temp_root, LEGACY_CACHE_DIRNAME)
+            stable_root = os.path.join(temp_dir, 'stable')
+            source = os.path.join(legacy_root, 'cache', 'book.db')
+            destination = os.path.join(stable_root, 'cache', 'book.db')
+            create_cache_database(
+                source, [cache_row(1, 'legacy-md5', 'Legacy translation')])
+            source_before = read_file_bytes(source)
+            values = {
+                'cache_path': None,
+                'cache_migration_version': 0,
+            }
+            config = Mock()
+            config.get.side_effect = values.get
+            config.save.side_effect = lambda **kwargs: values.update(kwargs)
+            original_lstat = os.lstat
+            failed = [False]
+
+            def fail_legacy_root_once(path):
+                if (os.path.normpath(path) == os.path.normpath(legacy_root)
+                        and not failed[0]):
+                    failed[0] = True
+                    raise PermissionError(13, 'permission denied', path)
+                return original_lstat(path)
+
+            with patch.object(
+                    cache_module.tempfile, 'gettempdir',
+                    return_value=temp_root), \
+                    patch.object(
+                        cache_module, 'get_config', return_value=config), \
+                    patch.object(
+                        cache_module, 'default_cache_path',
+                        return_value=stable_root), \
+                    patch.object(
+                        cache_module.os, 'lstat',
+                        side_effect=fail_legacy_root_once):
+                first = cache_module.custom_cache_path()
+                first_values = dict(values)
+                destination_after_first = os.path.exists(destination)
+                second = cache_module.custom_cache_path()
+                third = cache_module.custom_cache_path()
+
+            self.assertTrue(failed[0])
+            self.assertEqual(0, first_values['cache_migration_version'])
+            self.assertIsNone(first_values['cache_path'])
+            self.assertFalse(destination_after_first)
+            self.assertEqual(stable_root, first)
+            self.assertEqual(stable_root, second)
+            self.assertEqual(stable_root, third)
+            self.assertEqual(1, values['cache_migration_version'])
+            self.assertEqual(stable_root, values['cache_path'])
+            config.save.assert_called_once_with(
+                cache_path=stable_root, cache_migration_version=1)
+            self.assertTrue(os.path.exists(destination))
+            self.assertEqual(source_before, read_file_bytes(source))
+
+    def test_absent_legacy_root_completes_migration(self):
+        with TemporaryDirectory() as temp_dir:
+            temp_root = os.path.join(temp_dir, 'actual-temp')
+            stable_root = os.path.join(temp_dir, 'stable')
+            os.makedirs(temp_root)
+            values = {
+                'cache_path': None,
+                'cache_migration_version': 0,
+            }
+            config = Mock()
+            config.get.side_effect = values.get
+            config.save.side_effect = lambda **kwargs: values.update(kwargs)
+
+            with patch.object(
+                    cache_module.tempfile, 'gettempdir',
+                    return_value=temp_root), \
+                    patch.object(
+                        cache_module, 'get_config', return_value=config), \
+                    patch.object(
+                        cache_module, 'default_cache_path',
+                        return_value=stable_root):
+                selected = cache_module.custom_cache_path()
+
+            self.assertEqual(stable_root, selected)
+            self.assertEqual(1, values['cache_migration_version'])
+            self.assertEqual(stable_root, values['cache_path'])
+            config.save.assert_called_once_with(
+                cache_path=stable_root, cache_migration_version=1)
+
     def test_arbitrary_same_basename_path_remains_custom(self):
         with TemporaryDirectory() as temp_dir:
             temp_root = os.path.join(temp_dir, 'actual-temp')
@@ -362,9 +449,6 @@ class TestCacheStorage(unittest.TestCase):
                         cache_module, 'default_cache_path',
                         return_value=stable_root), \
                     patch.object(
-                        cache_module, 'discover_legacy_cache_roots',
-                        return_value=[legacy_root]) as discover, \
-                    patch.object(
                         cache_module, 'migrate_legacy_caches',
                         return_value=True) as migrate:
                 first = cache_module.custom_cache_path()
@@ -372,8 +456,7 @@ class TestCacheStorage(unittest.TestCase):
 
             self.assertEqual(stable_root, first)
             self.assertEqual(stable_root, second)
-            discover.assert_called_once_with(legacy_root)
-            migrate.assert_called_once_with(stable_root, [legacy_root])
+            migrate.assert_called_once_with(stable_root)
             config.save.assert_called_once_with(
                 cache_path=stable_root, cache_migration_version=1)
 
@@ -503,6 +586,78 @@ class TestCacheStorage(unittest.TestCase):
                 os.path.join(stable_root, 'cache', 'corrupt.db')))
             self.assertFalse(os.path.exists(
                 os.path.join(stable_root, 'cache', 'wrong-schema.db')))
+            for path, before in source_bytes.items():
+                self.assertEqual(before, read_file_bytes(path))
+
+    def test_no_code_sqlite_errors_skip_corrupt_and_retry_operational(self):
+        class NoCodeDatabaseError(sqlite3.DatabaseError):
+            pass
+
+        class NoCodeOperationalError(sqlite3.OperationalError):
+            pass
+
+        with TemporaryDirectory() as temp_dir:
+            temp_root = os.path.join(temp_dir, 'actual-temp')
+            legacy_root = os.path.join(temp_root, LEGACY_CACHE_DIRNAME)
+            stable_root = os.path.join(temp_dir, 'stable')
+            source = os.path.join(legacy_root, 'cache', 'book.db')
+            corrupt = os.path.join(legacy_root, 'cache', 'corrupt.db')
+            destination = os.path.join(stable_root, 'cache', 'book.db')
+            create_cache_database(
+                source, [cache_row(1, 'legacy-md5', 'Legacy translation')])
+            with open(corrupt, 'wb') as stream:
+                stream.write(b'not a sqlite database')
+            source_bytes = {
+                path: read_file_bytes(path) for path in (source, corrupt)}
+            values = {
+                'cache_path': legacy_root,
+                'cache_migration_version': 0,
+            }
+            config = Mock()
+            config.get.side_effect = values.get
+            config.save.side_effect = lambda **kwargs: values.update(kwargs)
+            read_only = cache_module._read_only_cache_database
+            operational_failed = [False]
+
+            def no_code_read_only(path):
+                if os.path.basename(path) == 'corrupt.db':
+                    raise NoCodeDatabaseError('file is not a database')
+                if not operational_failed[0]:
+                    operational_failed[0] = True
+                    raise NoCodeOperationalError('database is locked')
+                return read_only(path)
+
+            with patch.object(
+                    cache_module.tempfile, 'gettempdir',
+                    return_value=temp_root), \
+                    patch.object(
+                        cache_module, 'get_config', return_value=config), \
+                    patch.object(
+                        cache_module, 'default_cache_path',
+                        return_value=stable_root), \
+                    patch.object(
+                        cache_module, '_read_only_cache_database',
+                        side_effect=no_code_read_only):
+                first = cache_module.custom_cache_path()
+                first_values = dict(values)
+                destination_after_first = os.path.exists(destination)
+                second = cache_module.custom_cache_path()
+                third = cache_module.custom_cache_path()
+
+            self.assertTrue(operational_failed[0])
+            self.assertEqual(0, first_values['cache_migration_version'])
+            self.assertEqual(legacy_root, first_values['cache_path'])
+            self.assertFalse(destination_after_first)
+            self.assertEqual(stable_root, first)
+            self.assertEqual(stable_root, second)
+            self.assertEqual(stable_root, third)
+            self.assertEqual(1, values['cache_migration_version'])
+            self.assertEqual(stable_root, values['cache_path'])
+            config.save.assert_called_once_with(
+                cache_path=stable_root, cache_migration_version=1)
+            self.assertTrue(os.path.exists(destination))
+            self.assertFalse(os.path.exists(
+                os.path.join(stable_root, 'cache', 'corrupt.db')))
             for path, before in source_bytes.items():
                 self.assertEqual(before, read_file_bytes(path))
 
@@ -808,6 +963,40 @@ class TestCacheDatabaseMigration(unittest.TestCase):
         self.assertTrue(args[0].startswith('file:'))
         self.assertTrue(args[0].endswith('?mode=ro'))
         self.assertTrue(kwargs['uri'])
+
+    def test_no_code_sqlite_errors_are_classified_compatibly(self):
+        class NoCodeDatabaseError(sqlite3.DatabaseError):
+            pass
+
+        class NoCodeOperationalError(sqlite3.OperationalError):
+            pass
+
+        not_database = NoCodeDatabaseError('file is not a database')
+        corrupt = NoCodeDatabaseError('database disk image is malformed')
+        unknown_database = NoCodeDatabaseError('unknown database failure')
+        locked = NoCodeOperationalError('database is locked')
+        misleading_operational = NoCodeOperationalError(
+            'file is not a database')
+        for error in (
+                not_database, corrupt, unknown_database, locked,
+                misleading_operational):
+            self.assertFalse(hasattr(error, 'sqlite_errorcode'))
+
+        self.assertEqual(
+            cache_module.CACHE_DATABASE_INVALID,
+            cache_module._sqlite_error_status(not_database))
+        self.assertEqual(
+            cache_module.CACHE_DATABASE_INVALID,
+            cache_module._sqlite_error_status(corrupt))
+        self.assertEqual(
+            cache_module.CACHE_DATABASE_ERROR,
+            cache_module._sqlite_error_status(unknown_database))
+        self.assertEqual(
+            cache_module.CACHE_DATABASE_ERROR,
+            cache_module._sqlite_error_status(locked))
+        self.assertEqual(
+            cache_module.CACHE_DATABASE_ERROR,
+            cache_module._sqlite_error_status(misleading_operational))
 
     def test_reordered_cache_columns_are_rejected(self):
         source = self.source_path()
