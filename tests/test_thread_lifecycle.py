@@ -6,11 +6,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from qt.core import Qt  # type: ignore
+
 from .. import advanced
 from ..advanced import AdvancedTranslation, PreparationWorker, TranslationWorker
 from ..components import chatgpt, engine
 from ..components.chatgpt import ChatgptBatchTranslationManager
-from ..components.engine import EngineTester
+from ..components.engine import EngineTester, EngineWorker
 from .. import setting
 from ..setting import TranslationSetting
 
@@ -67,6 +69,57 @@ class TestDialogThreadOwnership(unittest.TestCase):
 
 
 class TestWorkerExceptionCleanup(unittest.TestCase):
+    def test_engine_usage_handoff_is_success_only_and_balances_counters(self):
+        class Translator:
+            def __init__(self, fail=False):
+                self.fail = fail
+                self.usage_calls = 0
+                self.states = []
+
+            def translate(self, text):
+                if self.fail:
+                    raise RuntimeError('translation failed')
+                return text
+
+            def get_usage(self):
+                self.usage_calls += 1
+                self.states.append((
+                    translate_worker.on_working,
+                    usage_worker.on_working,
+                ))
+
+        translator = Translator()
+        translate_worker = EngineWorker(translator)
+        usage_worker = EngineWorker(translator)
+        translate_worker.complete.connect(
+            usage_worker.request_usage,
+            Qt.ConnectionType.DirectConnection,
+        )
+
+        translate_worker.request_translation('success')
+
+        self.assertEqual(1, translator.usage_calls)
+        self.assertEqual([(True, True)], translator.states)
+        self.assertFalse(translate_worker.on_working)
+        self.assertFalse(usage_worker.on_working)
+
+        failing_translator = Translator(fail=True)
+        translate_worker = EngineWorker(failing_translator)
+        usage_worker = EngineWorker(failing_translator)
+        translate_worker.complete.connect(
+            usage_worker.request_usage,
+            Qt.ConnectionType.DirectConnection,
+        )
+
+        with patch.object(engine, 'traceback_error',
+                          return_value='translation traceback'), \
+                patch.object(engine.log, 'error'):
+            translate_worker.request_translation('failure')
+
+        self.assertEqual(0, failing_translator.usage_calls)
+        self.assertFalse(translate_worker.on_working)
+        self.assertFalse(usage_worker.on_working)
+
     def test_preparation_success_resets_state_before_completion(self):
         class Ebook:
             source_lang = 'English'

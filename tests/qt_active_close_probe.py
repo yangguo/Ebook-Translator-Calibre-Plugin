@@ -5,7 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from qt.core import (  # type: ignore
-    QApplication, QComboBox, QDialog, QThread, QWidget, pyqtSlot)
+    QApplication, QComboBox, QCoreApplication, QDialog, QEvent, QObject,
+    QThread, QWidget, pyqtSlot)
 
 from calibre_plugins.ebook_translator import setting
 from calibre_plugins.ebook_translator.components.engine import EngineTester
@@ -35,6 +36,10 @@ class BlockingTranslator:
     def __init__(self):
         self.entered = threading.Event()
         self.release = threading.Event()
+        self.usage_entered = threading.Event()
+        self.usage_release = threading.Event()
+        self._usage_lock = threading.Lock()
+        self._usage_calls = 0
 
     def set_source_lang(self, language):
         self.source_lang = language
@@ -43,7 +48,19 @@ class BlockingTranslator:
         self.target_lang = language
 
     def get_usage(self):
+        with self._usage_lock:
+            self._usage_calls += 1
+            usage_call = self._usage_calls
+        if usage_call == 2:
+            self.usage_entered.set()
+            if not self.usage_release.wait(5):
+                raise RuntimeError('usage probe timed out')
         return None
+
+    @property
+    def usage_calls(self):
+        with self._usage_lock:
+            return self._usage_calls
 
     def translate(self, text):
         self.entered.set()
@@ -62,6 +79,8 @@ def probe_engine_tester():
     parent = Parent()
     translator = BlockingTranslator()
     dialog = EngineTester(parent, translator)
+    usage_thread = dialog.usage_thread
+    translation_thread = dialog.translation_thread
     finished = []
     dialog.finished.connect(lambda result: finished.append((
         result,
@@ -71,27 +90,70 @@ def probe_engine_tester():
     try:
         if not process_until(lambda: not dialog.usage_worker.on_working):
             raise AssertionError('initial usage request did not finish')
+        if translator.usage_calls != 1:
+            raise AssertionError('unexpected initial usage calls: %r' %
+                                 translator.usage_calls)
         dialog.translate_worker.request_translation('probe')
         if not process_until(translator.entered.is_set):
             raise AssertionError('translation request did not start')
 
-        started = time.monotonic()
-        dialog.done(4)
-        dialog.done(8)
-        elapsed = time.monotonic() - started
-        if elapsed >= 0.1:
+        class CloseRequestTarget(QObject):
+            def __init__(self, target_dialog):
+                QObject.__init__(self)
+                self.target_dialog = target_dialog
+                self.results = [4, 8]
+                self.elapsed = []
+
+            def event(self, event):
+                if event.type() != QEvent.Type.User:
+                    return QObject.event(self, event)
+                result = self.results.pop(0)
+                started = time.monotonic()
+                self.target_dialog.done(result)
+                self.elapsed.append(time.monotonic() - started)
+                return True
+
+        close_target = CloseRequestTarget(dialog)
+        QCoreApplication.postEvent(close_target, QEvent(QEvent.Type.User))
+        QCoreApplication.postEvent(close_target, QEvent(QEvent.Type.User))
+
+        # Let translation complete without draining the GUI queue. The close
+        # requests above must stay ahead of success handling posted by the
+        # translation thread.
+        translator.release.set()
+        deadline = time.monotonic() + 5
+        while (dialog.translate_worker.on_working and
+               time.monotonic() < deadline):
+            time.sleep(0.005)
+        if dialog.translate_worker.on_working:
+            raise AssertionError('translation request did not finish')
+
+        app.processEvents()
+        if close_target.elapsed and max(close_target.elapsed) >= 0.1:
             raise AssertionError('active EngineTester close blocked')
         if finished:
             raise AssertionError('EngineTester closed before work completed')
+        if not translator.usage_entered.wait(5):
+            raise AssertionError('success usage refresh did not start')
+        if translator.usage_calls != 2:
+            raise AssertionError('success usage refresh did not run once: %r' %
+                                 translator.usage_calls)
+        if (not dialog.usage_worker.on_working or
+                dialog.translate_worker.on_working):
+            raise AssertionError('unexpected worker state before usage release')
 
-        translator.release.set()
+        translator.usage_release.set()
         if not process_until(lambda: bool(finished)):
             raise AssertionError('EngineTester did not finish deferred close')
         if finished != [(4, False, False)]:
             raise AssertionError('unexpected EngineTester state: %r' % finished)
+        if (dialog.usage_worker.on_working or
+                dialog.translate_worker.on_working):
+            raise AssertionError('worker request counters did not balance')
     finally:
         translator.release.set()
-        for thread in (dialog.usage_thread, dialog.translation_thread):
+        translator.usage_release.set()
+        for thread in (usage_thread, translation_thread):
             if thread.isRunning():
                 thread.quit()
                 thread.wait()

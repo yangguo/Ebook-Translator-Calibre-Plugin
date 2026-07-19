@@ -83,6 +83,7 @@ class EngineWorker(QObject):
         self._begin_request()
         self.translate.emit(text)
 
+    @pyqtSlot()
     def request_usage(self):
         self._begin_request()
         self.check.emit()
@@ -201,7 +202,7 @@ class EngineTester(QDialog):
             else:
                 usage.setVisible(False)
         self.usage_worker.usage.connect(check_usage)
-        self._request_usage()
+        self.usage_worker.request_usage()
 
         self.translate_worker = EngineWorker(self.translator)
         self.translate_worker.moveToThread(self.translation_thread)
@@ -210,15 +211,17 @@ class EngineTester(QDialog):
 
         self.translate_worker.clear.connect(target.clear)
         self.translate_worker.result.connect(target.insertPlainText)
-        self.translate_worker.complete.connect(self._request_usage)
+        # Reserve the success-driven usage request before translate_text()
+        # decrements its pending count. request_usage() only mutates locked
+        # state and emits check; Qt then queues check_usage() to usage_thread.
+        self.translate_worker.complete.connect(
+            self.usage_worker.request_usage,
+            Qt.ConnectionType.DirectConnection,
+        )
 
         def test_translate():
             self.translate_worker.request_translation(source.toPlainText())
         translate.clicked.connect(test_translate)
-
-    @pyqtSlot()
-    def _request_usage(self):
-        self.usage_worker.request_usage()
 
     @pyqtSlot()
     def _complete_pending_done(self):
