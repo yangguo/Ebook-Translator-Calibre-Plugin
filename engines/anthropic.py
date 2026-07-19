@@ -174,14 +174,17 @@ class ClaudeTranslate(GenAI):
                         .format(chunk['error']['message']))
 
     def _capture_token_usage(self, data):
-        usage = data.get('usage') or {}
-        if data.get('type') == 'message_start':
-            usage = (data.get('message') or {}).get('usage') or usage
+        usage = self._get_token_usage(data, 'usage')
+        is_message_start = data.get('type') == 'message_start'
+        if is_message_start:
+            usage = self._get_token_usage(data.get('message'), 'usage') \
+                or usage
         if not usage:
             return
         self.set_token_usage(
             input_tokens=usage.get('input_tokens'),
-            output_tokens=usage.get('output_tokens'))
+            output_tokens=usage.get('output_tokens'),
+            complete=not is_message_start)
 
 
 class ClaudeBatchTranslate:

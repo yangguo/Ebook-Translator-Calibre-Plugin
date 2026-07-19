@@ -464,7 +464,7 @@ class GeminiTranslate(GenAI):
                     break
 
     def _capture_token_usage(self, data):
-        usage = data.get('usageMetadata') or {}
+        usage = self._get_token_usage(data, 'usageMetadata')
         if not usage:
             return
         self.set_token_usage(

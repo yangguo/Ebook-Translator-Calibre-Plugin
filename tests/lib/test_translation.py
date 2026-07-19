@@ -7,6 +7,7 @@ from ...lib.translation import (
     Glossary, ProgressBar, Translation, get_engine_class, get_translation)
 from ...lib.exception import TranslationCanceled, TranslationFailed
 from ...engines.base import Base
+from ...engines.anthropic import ClaudeTranslate
 from ...engines.deepl import DeeplTranslate
 
 
@@ -258,6 +259,39 @@ class TestTranslation(unittest.TestCase):
 
         self.assertEqual('fallback result', result)
         fallback.translate.assert_called_once_with('text')
+
+    def test_interrupted_partial_usage_is_estimated_before_fallback(self):
+        ClaudeTranslate.set_config({'api_keys': ['a']})
+        primary = ClaudeTranslate()
+        primary.free = False
+        primary.stream = True
+        response = Mock()
+        response.readline.side_effect = [
+            b'data: {"type":"message_start","message":{"usage":'
+            b'{"input_tokens":1}}}',
+            b'data: {"type":"content_block_delta","delta":'
+            b'{"text":"partial"}}',
+            RuntimeError('stream failed'),
+        ]
+
+        def interrupted_stream(_text):
+            primary._begin_token_request('x' * 80)
+            return primary.get_result(response)
+
+        primary.translate = interrupted_stream
+        fallback = Mock(free=False)
+        fallback.translate.return_value = 'fallback result'
+        translation = Translation(
+            primary, self.glossary, fallback, token_limit=10)
+
+        with self.assertRaises(TranslationCanceled):
+            translation.translate_text(0, 'source')
+
+        self.assertTrue(translation.token_usage['estimated'])
+        self.assertGreater(translation.token_usage['input_tokens'], 1)
+        self.assertGreater(translation.token_usage['output_tokens'], 0)
+        self.assertGreaterEqual(translation.token_usage['total_tokens'], 10)
+        fallback.translate.assert_not_called()
 
     def test_translate_text_uses_fallback_when_primary_returns_empty_text(self):
         fallback = Mock()

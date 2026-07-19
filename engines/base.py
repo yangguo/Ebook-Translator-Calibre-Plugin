@@ -1,6 +1,7 @@
 import socket
 import os.path
 import threading
+from collections.abc import Mapping
 from typing import Any
 
 from mechanize import HTTPError
@@ -254,9 +255,30 @@ class Base:
         self._token_state.request_data = request_data
         self._token_state.usage = None
         self._token_state.usage_invalid = False
+        self._token_state.usage_fields = set()
+        self._token_state.usage_complete = False
+
+    def _invalidate_token_usage(self):
+        self._token_state.usage = None
+        self._token_state.usage_invalid = True
+        self._token_state.usage_fields = set()
+        self._token_state.usage_complete = False
+
+    def _get_token_usage(self, data, key):
+        if not isinstance(data, Mapping):
+            if data:
+                self._invalidate_token_usage()
+            return {}
+        usage = data.get(key)
+        if isinstance(usage, Mapping):
+            return usage
+        if usage:
+            self._invalidate_token_usage()
+        return {}
 
     def set_token_usage(
-            self, input_tokens=None, output_tokens=None, total_tokens=None):
+            self, input_tokens=None, output_tokens=None, total_tokens=None,
+            complete=True):
         if getattr(self._token_state, 'usage_invalid', False):
             return
 
@@ -277,10 +299,16 @@ class Base:
             output_tokens = normalize(output_tokens)
             total_tokens = normalize(total_tokens)
         except (TypeError, ValueError, OverflowError):
-            self._token_state.usage = None
-            self._token_state.usage_invalid = True
+            self._invalidate_token_usage()
             return
 
+        fields = getattr(self._token_state, 'usage_fields', set()).copy()
+        if input_tokens is not None:
+            fields.add('input')
+        if output_tokens is not None:
+            fields.add('output')
+        if total_tokens is not None:
+            fields.add('total')
         current = getattr(self._token_state, 'usage', None)
         if current is None:
             current = TokenUsage()
@@ -292,14 +320,24 @@ class Base:
             total_tokens = input_tokens + output_tokens
         self._token_state.usage = TokenUsage(
             input_tokens, output_tokens, total_tokens, False)
+        self._token_state.usage_fields = fields
+        has_complete_counts = 'total' in fields \
+            or {'input', 'output'}.issubset(fields)
+        self._token_state.usage_complete = \
+            getattr(self._token_state, 'usage_complete', False) \
+            or bool(complete) and has_complete_counts
 
     def consume_token_usage(self, output=''):
         usage = getattr(self._token_state, 'usage', None)
+        usage_complete = getattr(
+            self._token_state, 'usage_complete', False)
         request_data = getattr(self._token_state, 'request_data', '')
         self._token_state.usage = None
         self._token_state.request_data = ''
         self._token_state.usage_invalid = False
-        if usage is not None and usage.total_tokens > 0:
+        self._token_state.usage_fields = set()
+        self._token_state.usage_complete = False
+        if usage_complete and usage is not None and usage.total_tokens > 0:
             return usage
         input_tokens = token_estimate(request_data)
         output_tokens = token_estimate(output)

@@ -185,7 +185,7 @@ class ChatgptTranslate(GenAI):
                     continue
 
     def _capture_token_usage(self, data):
-        usage = data.get('usage') or {}
+        usage = self._get_token_usage(data, 'usage')
         if not usage:
             return
         self.set_token_usage(

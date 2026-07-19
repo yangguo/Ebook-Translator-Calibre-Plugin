@@ -629,6 +629,22 @@ class TestChatgptTranslate(unittest.TestCase):
         self.assertTrue(usage.estimated)
         self.assertGreater(usage.total_tokens, 0)
 
+    def test_non_mapping_usage_does_not_reject_translation(self):
+        self.translator.stream = False
+        for invalid_usage in ('invalid', ['invalid']):
+            with self.subTest(invalid_usage=invalid_usage):
+                self.translator._begin_token_request(
+                    '{"prompt":"source"}')
+                result = self.translator.get_result(json.dumps({
+                    'choices': [{'message': {'content': '你好'}}],
+                    'usage': invalid_usage,
+                }))
+
+                self.assertEqual('你好', result)
+                usage = self.translator.consume_token_usage(result)
+                self.assertTrue(usage.estimated)
+                self.assertGreater(usage.total_tokens, 0)
+
     def test_captures_stream_token_usage(self):
         self.translator._begin_token_request('{}')
         response = Mock()
@@ -1154,6 +1170,19 @@ data: {"type":"message_stop"}
             usage.input_tokens, usage.output_tokens,
             usage.total_tokens, usage.estimated))
 
+    def test_non_mapping_usage_does_not_reject_translation(self):
+        self.translator.stream = False
+        self.translator._begin_token_request('{"prompt":"source"}')
+        result = self.translator.get_result(json.dumps({
+            'content': [{'text': '你好'}],
+            'usage': ['invalid'],
+        }))
+
+        self.assertEqual('你好', result)
+        usage = self.translator.consume_token_usage(result)
+        self.assertTrue(usage.estimated)
+        self.assertGreater(usage.total_tokens, 0)
+
     def test_captures_stream_token_usage(self):
         self.translator._begin_token_request('{}')
         response = Mock()
@@ -1199,6 +1228,19 @@ class TestGeminiTranslate(unittest.TestCase):
         self.assertEqual((14, 6, 20, False), (
             usage.input_tokens, usage.output_tokens,
             usage.total_tokens, usage.estimated))
+
+    def test_non_mapping_usage_does_not_reject_translation(self):
+        self.translator.stream = False
+        self.translator._begin_token_request('{"prompt":"source"}')
+        result = self.translator.get_result(json.dumps({
+            'candidates': [{'content': {'parts': [{'text': '你好'}]}}],
+            'usageMetadata': 'invalid',
+        }))
+
+        self.assertEqual('你好', result)
+        usage = self.translator.consume_token_usage(result)
+        self.assertTrue(usage.estimated)
+        self.assertGreater(usage.total_tokens, 0)
 
     def test_captures_usage_only_stream_chunk(self):
         self.translator._begin_token_request('{}')
