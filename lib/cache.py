@@ -142,13 +142,28 @@ def _single_column_unique_columns(connection, table):
         if not is_unique or is_partial:
             continue
         index_name = str(index[1]).replace('"', '""')
-        columns = [
-            row[2] for row in connection.execute(
-                'PRAGMA index_info("%s")' % index_name).fetchall()
-            if row[2] is not None]
-        if len(columns) == 1:
-            unique_columns.add(columns[0])
+        index_terms = [
+            row for row in connection.execute(
+                'PRAGMA index_xinfo("%s")' % index_name).fetchall()
+            if len(row) < 6 or row[5]]
+        if (len(index_terms) == 1
+                and index_terms[0][1] >= 0
+                and index_terms[0][2] is not None):
+            unique_columns.add(index_terms[0][2])
     return unique_columns
+
+
+def _sqlite_error_status(error):
+    error_code = getattr(error, 'sqlite_errorcode', None)
+    if error_code is not None:
+        primary_code = error_code & 0xff
+        invalid_codes = {
+            getattr(sqlite3, 'SQLITE_CORRUPT', 11),
+            getattr(sqlite3, 'SQLITE_NOTADB', 26),
+        }
+        if primary_code in invalid_codes:
+            return CACHE_DATABASE_INVALID
+    return CACHE_DATABASE_ERROR
 
 
 def _cache_database_status(path):
@@ -162,8 +177,10 @@ def _cache_database_status(path):
     connection = None
     try:
         connection = _read_only_cache_database(path)
-    except (OSError, sqlite3.OperationalError):
+    except OSError:
         return CACHE_DATABASE_ERROR
+    except sqlite3.DatabaseError as error:
+        return _sqlite_error_status(error)
 
     try:
         if connection.execute('PRAGMA quick_check').fetchone() != ('ok',):
@@ -186,8 +203,8 @@ def _cache_database_status(path):
         if 'key' not in info_unique:
             return CACHE_DATABASE_INVALID
         return CACHE_DATABASE_VALID
-    except sqlite3.DatabaseError:
-        return CACHE_DATABASE_INVALID
+    except sqlite3.DatabaseError as error:
+        return _sqlite_error_status(error)
     finally:
         if connection is not None:
             connection.close()
@@ -349,6 +366,28 @@ def _merge_cache_database(source, destination):
             destination_connection.close()
 
 
+def _legacy_cache_database_paths(root):
+    cache_root = os.path.join(root, 'cache')
+    try:
+        metadata = os.lstat(cache_root)
+    except FileNotFoundError:
+        return True, []
+    except OSError:
+        return False, []
+    if (not stat.S_ISDIR(metadata.st_mode)
+            or stat.S_ISLNK(metadata.st_mode)):
+        return True, []
+
+    try:
+        with os.scandir(cache_root) as entries:
+            paths = [
+                entry.path for entry in entries
+                if entry.name.endswith('.db')]
+    except OSError:
+        return False, []
+    return True, sorted(paths)
+
+
 def migrate_legacy_caches(destination_root, legacy_roots=None):
     roots = (
         discover_legacy_cache_roots()
@@ -364,7 +403,11 @@ def migrate_legacy_caches(destination_root, legacy_roots=None):
         if root_identity in seen or root_identity == destination_identity:
             continue
         seen.add(root_identity)
-        for source in sorted(glob(os.path.join(root, 'cache', '*.db'))):
+        enumerated, sources = _legacy_cache_database_paths(root)
+        if not enumerated:
+            completed = False
+            continue
+        for source in sources:
             source_status = _cache_database_status(source)
             if source_status == CACHE_DATABASE_INVALID:
                 continue
