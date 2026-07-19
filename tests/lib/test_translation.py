@@ -1,10 +1,13 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch, Mock, call
 
 from ...lib.utils import dummy
-from ...lib.translation import Glossary, ProgressBar, Translation
+from ...lib.translation import (
+    Glossary, ProgressBar, Translation, get_engine_class, get_translation)
 from ...lib.exception import TranslationCanceled, TranslationFailed
 from ...engines.base import Base
+from ...engines.anthropic import ClaudeTranslate
 from ...engines.deepl import DeeplTranslate
 
 
@@ -99,6 +102,475 @@ class TestTranslation(unittest.TestCase):
         self.assertEqual(0, self.translation.total)
         self.assertIsInstance(self.translation.progress_bar, ProgressBar)
         self.assertEqual(0, self.translation.abort_count)
+        self.assertTrue(hasattr(self.translation, 'token_usage'))
+        self.assertEqual(0, self.translation.token_usage['total_tokens'])
+        self.assertEqual(0, self.translation.token_limit)
+
+    def test_translate_text_uses_fallback_when_primary_errors(self):
+        fallback = Mock()
+        self.translator.translate.side_effect = Exception('primary failed')
+        fallback.translate.return_value = 'fallback result'
+        translation = Translation(
+            self.translator, self.glossary, fallback, ['cannot translate'])
+
+        result = translation.translate_text(0, 'text')
+
+        self.assertEqual('fallback result', result)
+        fallback.translate.assert_called_once_with('text')
+
+    def test_translate_text_uses_primary_result(self):
+        fallback = Mock()
+        self.translator.translate.return_value = 'primary result'
+        translation = Translation(
+            self.translator, self.glossary, fallback, ['cannot translate'])
+
+        result = translation.translate_text(0, 'text')
+
+        self.assertEqual('primary result', result)
+        fallback.translate.assert_not_called()
+
+    def test_translate_text_uses_fallback_when_primary_refuses(self):
+        fallback = Mock()
+        self.translator.translate.return_value = \
+            'Sorry, I CANNOT TRANSLATE this content.'
+        fallback.translate.return_value = 'fallback result'
+        translation = Translation(
+            self.translator, self.glossary, fallback, ['cannot translate'])
+
+        result = translation.translate_text(0, 'text')
+
+        self.assertEqual('fallback result', result)
+        fallback.translate.assert_called_once_with('text')
+
+    def test_translate_text_accepts_refusal_keyword_from_fallback(self):
+        fallback = Mock()
+        self.translator.translate.return_value = \
+            'Sorry, I cannot translate this content.'
+        fallback.translate.return_value = 'Sorry，这正是因为我读过她的文字。'
+        translation = Translation(
+            self.translator, self.glossary, fallback, ['sorry'])
+
+        result = translation.translate_text(0, 'text')
+
+        self.assertEqual('Sorry，这正是因为我读过她的文字。', result)
+
+    def test_translate_text_accepts_token_limit_with_fallback(self):
+        fallback = Mock()
+        self.translator.translate.side_effect = Exception('primary failed')
+        fallback.translate.return_value = 'fallback result'
+        translation = Translation(
+            self.translator, self.glossary, fallback, ['cannot translate'],
+            token_limit=100)
+
+        self.assertEqual('fallback result', translation.translate_text(0, 'text'))
+        fallback.translate.assert_called_once_with('text')
+
+    def test_records_each_fallback_attempt_on_its_own_engine(self):
+        primary = Base()
+        fallback = Base()
+        primary.free = False
+        fallback.free = False
+
+        def fail_primary(_text):
+            primary._begin_token_request('primary request')
+            primary.set_token_usage(8, 0, 8)
+            raise RuntimeError('primary failed')
+
+        def use_fallback(_text):
+            fallback._begin_token_request('fallback request')
+            fallback.set_token_usage(3, 2, 5)
+            return 'fallback result'
+
+        primary.translate = fail_primary
+        fallback.translate = use_fallback
+        translation = Translation(primary, self.glossary, fallback)
+
+        result = translation.translate_text(0, 'text')
+
+        self.assertEqual('fallback result', result)
+        self.assertEqual(13, translation.token_usage['total_tokens'])
+        self.assertEqual(0, fallback.consume_token_usage().total_tokens)
+
+    def test_tracks_paid_fallback_when_primary_is_free(self):
+        self.translator.free = True
+        self.translator.translate.side_effect = RuntimeError('primary failed')
+        fallback = Mock(free=False)
+        fallback.translate.return_value = 'fallback result'
+        fallback.consume_token_usage.return_value = SimpleNamespace(
+            input_tokens=4, output_tokens=2, total_tokens=6,
+            estimated=False)
+        translation = Translation(
+            self.translator, self.glossary, fallback, token_limit=10)
+
+        result = translation.translate_text(0, 'text')
+
+        self.assertEqual('fallback result', result)
+        self.assertEqual(6, translation.token_usage['total_tokens'])
+        self.assertEqual(10, translation.token_limit)
+        fallback.consume_token_usage.assert_called_once_with('fallback result')
+
+    def test_does_not_start_fallback_after_primary_reaches_soft_limit(self):
+        def failed_stream():
+            yield 'partial'
+            raise RuntimeError('stream failed')
+
+        primary_results = (
+            RuntimeError('primary failed'),
+            '',
+            'Sorry, I cannot translate this content.',
+            failed_stream(),
+        )
+        for primary_result in primary_results:
+            with self.subTest(primary_result=type(primary_result).__name__):
+                primary = Mock(free=False)
+                if isinstance(primary_result, Exception):
+                    primary.translate.side_effect = primary_result
+                else:
+                    primary.translate.return_value = primary_result
+                primary.consume_token_usage.return_value = SimpleNamespace(
+                    input_tokens=8, output_tokens=2, total_tokens=10,
+                    estimated=False)
+                fallback = Mock(free=False)
+                fallback.translate.return_value = 'fallback result'
+                translation = Translation(
+                    primary, self.glossary, fallback, ['cannot translate'],
+                    token_limit=10)
+
+                with self.assertRaises(TranslationCanceled):
+                    translation.translate_text(0, 'text')
+
+                fallback.translate.assert_not_called()
+
+    def test_starts_fallback_when_failed_primary_is_below_soft_limit(self):
+        primary = Mock(free=False)
+        primary.translate.side_effect = RuntimeError('primary failed')
+        primary.consume_token_usage.return_value = SimpleNamespace(
+            input_tokens=7, output_tokens=2, total_tokens=9,
+            estimated=False)
+        fallback = Mock(free=False)
+        fallback.translate.return_value = 'fallback result'
+        fallback.consume_token_usage.return_value = SimpleNamespace(
+            input_tokens=1, output_tokens=1, total_tokens=2,
+            estimated=False)
+        translation = Translation(
+            primary, self.glossary, fallback, token_limit=10)
+
+        result = translation.translate_text(0, 'text')
+
+        self.assertEqual('fallback result', result)
+        fallback.translate.assert_called_once_with('text')
+
+    def test_interrupted_partial_usage_is_estimated_before_fallback(self):
+        ClaudeTranslate.set_config({'api_keys': ['a']})
+        primary = ClaudeTranslate()
+        primary.free = False
+        primary.stream = True
+        response = Mock()
+        response.readline.side_effect = [
+            b'data: {"type":"message_start","message":{"usage":'
+            b'{"input_tokens":1}}}',
+            b'data: {"type":"content_block_delta","delta":'
+            b'{"text":"partial"}}',
+            RuntimeError('stream failed'),
+        ]
+
+        def interrupted_stream(_text):
+            primary._begin_token_request('x' * 80)
+            return primary.get_result(response)
+
+        primary.translate = interrupted_stream
+        fallback = Mock(free=False)
+        fallback.translate.return_value = 'fallback result'
+        translation = Translation(
+            primary, self.glossary, fallback, token_limit=10)
+
+        with self.assertRaises(TranslationCanceled):
+            translation.translate_text(0, 'source')
+
+        self.assertTrue(translation.token_usage['estimated'])
+        self.assertGreater(translation.token_usage['input_tokens'], 1)
+        self.assertGreater(translation.token_usage['output_tokens'], 0)
+        self.assertGreaterEqual(translation.token_usage['total_tokens'], 10)
+        fallback.translate.assert_not_called()
+
+    def test_translate_text_uses_fallback_when_primary_returns_empty_text(self):
+        fallback = Mock()
+        self.translator.translate.return_value = '  \n'
+        fallback.translate.return_value = 'fallback result'
+        translation = Translation(
+            self.translator, self.glossary, fallback, ['cannot translate'])
+
+        result = translation.translate_text(0, 'text')
+
+        self.assertEqual('fallback result', result)
+
+    def test_translate_text_uses_fallback_when_primary_stream_is_empty(self):
+        fallback = Mock()
+        self.translator.translate.return_value = (chunk for chunk in [])
+        fallback.translate.return_value = 'fallback result'
+        translation = Translation(
+            self.translator, self.glossary, fallback, ['cannot translate'])
+
+        result = translation.translate_text(0, 'text')
+
+        self.assertEqual('fallback result', result)
+
+    def test_translate_text_detects_refusal_in_stream(self):
+        fallback = Mock()
+        self.translator.translate.return_value = (
+            chunk for chunk in ['I cannot ', 'translate this'])
+        fallback.translate.return_value = 'fallback result'
+        translation = Translation(
+            self.translator, self.glossary, fallback, ['cannot translate'])
+
+        result = translation.translate_text(0, 'text')
+
+        self.assertEqual('fallback result', result)
+
+    def test_translate_text_fails_after_both_engines_fail(self):
+        fallback = Mock()
+        self.translator.translate.side_effect = Exception('primary failed')
+        fallback.translate.side_effect = Exception('fallback failed')
+        self.translator.request_attempt = 0
+        self.translator.max_error_count = 10
+        self.translator.match_error.return_value = False
+        translation = Translation(
+            self.translator, self.glossary, fallback, ['cannot translate'])
+
+        with self.assertRaises(TranslationFailed) as cm:
+            translation.translate_text(0, 'text')
+
+        self.assertIn('primary failed', str(cm.exception))
+        self.assertIn('fallback failed', str(cm.exception))
+
+    def test_translate_text_does_not_fallback_when_primary_cancels(self):
+        fallback = Mock()
+        self.translator.translate.side_effect = TranslationCanceled('stop')
+        translation = Translation(
+            self.translator, self.glossary, fallback, ['cannot translate'])
+
+        with self.assertRaises(TranslationCanceled):
+            translation.translate_text(0, 'text')
+
+        fallback.translate.assert_not_called()
+
+    def test_translate_paragraph_records_fallback_engine(self):
+        fallback = Mock()
+        self.translator.translate.side_effect = Exception('primary failed')
+        fallback.translate.return_value = 'fallback result'
+        fallback.name = 'Fallback'
+        fallback.merge_enabled = False
+        fallback.get_target_lang.return_value = 'zh'
+        self.glossary.replace.return_value = 'text'
+        self.glossary.restore.return_value = '备用结果'
+        self.paragraph.translation = ''
+        translation = Translation(
+            self.translator, self.glossary, fallback, ['cannot translate'])
+
+        translation.translate_paragraph(self.paragraph)
+
+        self.assertEqual('备用结果', self.paragraph.translation)
+        self.assertEqual('Fallback', self.paragraph.engine_name)
+        self.assertEqual('zh', self.paragraph.target_lang)
+
+    @patch(f'{module_name}.get_config')
+    def test_factory_applies_engine_token_limit(self, mock_get_config):
+        mock_get_config.return_value = {
+            'glossary_enabled': False, 'log_translation': False}
+        translator = Mock(placeholder=Base.placeholder, token_limit=321)
+
+        translation = get_translation(translator)
+
+        self.assertEqual(321, translation.token_limit)
+
+    def test_accumulates_request_token_usage_and_emits_snapshot(self):
+        self.assertTrue(hasattr(self.translation, 'record_token_usage'))
+        usage_callback = Mock()
+        self.translation.set_token_usage_callback(usage_callback)
+        self.translator.free = False
+        self.translator.consume_token_usage.return_value = SimpleNamespace(
+            input_tokens=12, output_tokens=7, total_tokens=19,
+            estimated=False)
+
+        self.translation.record_token_usage(
+            self.translator, 'source', 'translation')
+
+        self.assertEqual(19, self.translation.token_usage['total_tokens'])
+        usage_callback.assert_called_once_with(self.translation.token_usage)
+
+    def test_does_not_count_free_engine_usage(self):
+        self.translator.free = True
+        self.translator.consume_token_usage.return_value = SimpleNamespace(
+            input_tokens=12, output_tokens=7, total_tokens=19,
+            estimated=False)
+        usage_callback = Mock()
+        self.translation.set_token_usage_callback(usage_callback)
+
+        self.translation.record_token_usage(
+            self.translator, 'source', 'translation')
+
+        self.assertEqual(0, self.translation.token_usage['total_tokens'])
+        self.translator.consume_token_usage.assert_not_called()
+        usage_callback.assert_not_called()
+
+    def test_estimates_when_engine_returns_invalid_usage(self):
+        self.translator.free = False
+        self.translator.consume_token_usage.return_value = Mock()
+
+        usage = self.translation.record_token_usage(
+            self.translator, 'source text', 'translated text')
+
+        self.assertTrue(usage['estimated'])
+        self.assertGreater(usage['total_tokens'], 0)
+
+    def test_estimates_input_for_engine_that_bypasses_base_translate(self):
+        self.translator.free = False
+        self.translator.consume_token_usage.return_value = SimpleNamespace(
+            input_tokens=0, output_tokens=4, total_tokens=4,
+            estimated=True)
+
+        usage = self.translation.record_token_usage(
+            self.translator, 'source text', 'translated text')
+
+        self.assertGreater(usage['input_tokens'], 0)
+        self.assertEqual(4, usage['output_tokens'])
+        self.assertEqual(
+            usage['input_tokens'] + 4, usage['total_tokens'])
+
+    def test_translate_text_records_successful_request_usage(self):
+        self.translator.free = False
+        self.translator.translate.return_value = 'translated'
+        self.translator.consume_token_usage.return_value = SimpleNamespace(
+            input_tokens=8, output_tokens=3, total_tokens=11,
+            estimated=False)
+
+        result = self.translation.translate_text(0, 'source')
+
+        self.assertEqual('translated', result)
+        self.assertEqual(11, self.translation.token_usage['total_tokens'])
+
+    @patch(f'{module_name}.Handler')
+    def test_token_limit_forces_serial_requests(self, mock_handler):
+        self.translator.free = False
+        self.translator.concurrency_limit = 8
+        self.translator.request_interval = 0
+        translation = Translation(
+            self.translator, self.glossary, token_limit=100)
+        paragraph = Mock(original='source')
+
+        translation.handle([paragraph])
+
+        self.assertEqual(1, mock_handler.call_args.args[1])
+
+    @patch(f'{module_name}.Handler')
+    def test_free_engine_ignores_token_limit(self, mock_handler):
+        self.translator.free = True
+        self.translator.concurrency_limit = 8
+        self.translator.request_interval = 0
+        translation = Translation(
+            self.translator, self.glossary, token_limit=100)
+        paragraph = Mock(original='source')
+
+        translation.handle([paragraph])
+
+        self.assertEqual(0, translation.token_limit)
+        self.assertEqual(8, mock_handler.call_args.args[1])
+
+    def test_stops_before_next_paragraph_after_soft_limit(self):
+        self.translator.free = False
+        self.translator.concurrency_limit = 4
+        self.translator.request_interval = 0
+        self.translator.merge_enabled = False
+        self.translator.name = 'Paid Engine'
+        self.translator.get_target_lang.return_value = 'zh'
+        self.translator.translate.return_value = 'translated'
+        self.translator.consume_token_usage.return_value = SimpleNamespace(
+            input_tokens=7, output_tokens=3, total_tokens=10,
+            estimated=False)
+        self.glossary.replace.side_effect = lambda text: text
+        self.glossary.restore.side_effect = lambda text: text
+        paragraphs = [
+            Mock(row=1, original='first', translation=''),
+            Mock(row=2, original='second', translation=''),
+        ]
+        translation = Translation(
+            self.translator, self.glossary, token_limit=10)
+
+        completed = translation.handle(paragraphs)
+
+        self.assertFalse(completed)
+        self.translator.translate.assert_called_once_with('first')
+        self.assertEqual('translated', paragraphs[0].translation)
+        self.assertEqual('', paragraphs[1].translation)
+        self.assertTrue(translation.token_usage['reached'])
+
+    def test_finishes_when_last_paragraph_reaches_soft_limit(self):
+        self.translator.free = False
+        self.translator.concurrency_limit = 4
+        self.translator.request_interval = 0
+        self.translator.merge_enabled = False
+        self.translator.name = 'Paid Engine'
+        self.translator.get_target_lang.return_value = 'zh'
+        self.translator.translate.return_value = 'translated'
+        self.translator.consume_token_usage.return_value = SimpleNamespace(
+            input_tokens=7, output_tokens=3, total_tokens=10,
+            estimated=False)
+        self.glossary.replace.side_effect = lambda text: text
+        self.glossary.restore.side_effect = lambda text: text
+        paragraph = Mock(row=1, original='only', translation='')
+        translation = Translation(
+            self.translator, self.glossary, token_limit=10)
+
+        completed = translation.handle([paragraph])
+
+        self.assertTrue(completed)
+        self.assertEqual('translated', paragraph.translation)
+        self.assertTrue(translation.token_usage['reached'])
+
+    def test_failed_only_request_reaching_limit_is_incomplete(self):
+        self.translator.free = False
+        self.translator.concurrency_limit = 1
+        self.translator.request_interval = 0
+        self.translator.translate.side_effect = RuntimeError('request failed')
+        self.translator.consume_token_usage.return_value = SimpleNamespace(
+            input_tokens=10, output_tokens=0, total_tokens=10,
+            estimated=True)
+        paragraph = Mock(row=1, original='only', translation='')
+        translation = Translation(
+            self.translator, self.glossary, token_limit=10)
+
+        completed = translation.handle([paragraph])
+
+        self.assertFalse(completed)
+        self.assertTrue(translation.token_usage['reached'])
+
+    def test_stream_failure_reaching_limit_stops_before_next_paragraph(self):
+        self.translator.free = False
+        self.translator.concurrency_limit = 1
+        self.translator.request_interval = 0
+        self.translator.merge_enabled = False
+        self.translator.consume_token_usage.return_value = SimpleNamespace(
+            input_tokens=7, output_tokens=3, total_tokens=10,
+            estimated=False)
+        self.glossary.replace.side_effect = lambda text: text
+
+        def failed_stream():
+            yield 'partial'
+            raise RuntimeError('stream failed')
+
+        self.translator.translate.side_effect = lambda _: failed_stream()
+        paragraphs = [
+            Mock(row=1, original='first', translation=''),
+            Mock(row=2, original='second', translation=''),
+        ]
+        translation = Translation(
+            self.translator, self.glossary, token_limit=10)
+
+        completed = translation.handle(paragraphs)
+
+        self.assertFalse(completed)
+        self.translator.translate.assert_called_once_with('first')
+        self.assertEqual('', paragraphs[1].translation)
 
     def test_set_fresh(self):
         self.assertFalse(self.translation.fresh)
@@ -288,3 +760,158 @@ class TestTranslation(unittest.TestCase):
         self.translation.translate_paragraph(self.paragraph)
 
         self.paragraph.do_aligment.assert_called_once_with('\n\n')
+
+
+class TestGetTranslation(unittest.TestCase):
+    def build_translation_with_limits(
+            self, primary_free, primary_limit, fallback_free, fallback_limit):
+        config = Mock()
+        config.get.side_effect = lambda key: {
+            'fallback_engine': 'Fallback',
+            'fallback_refusal_keywords': [],
+            'glossary_enabled': False,
+            'log_translation': False,
+        }.get(key)
+        primary = Mock(placeholder=Base.placeholder)
+        primary.name = 'Primary'
+        primary.source_lang = 'English'
+        primary.target_lang = 'Chinese'
+        primary.free = primary_free
+        primary.token_limit = primary_limit
+        fallback = Mock()
+        fallback.name = 'Fallback'
+        fallback.free = fallback_free
+        fallback.token_limit = fallback_limit
+
+        with patch(f'{module_name}.get_config', return_value=config), \
+                patch(f'{module_name}.get_engine_class'), \
+                patch(f'{module_name}.get_translator', return_value=fallback):
+            translation = get_translation(primary)
+        return translation, primary, fallback
+
+    @patch(f'{module_name}.get_config')
+    def test_custom_engine_classes_keep_independent_configuration(
+            self, mock_get_config):
+        custom_engines = {
+            name: '{{"name":"{}","languages":{{"English":"en"}},'
+            '"request":{{"url":"https://{}.example"}},'
+            '"response":"response"}}'.format(name, name.lower())
+            for name in ('Primary Custom', 'Fallback Custom')}
+        config = mock_get_config.return_value
+        config.get.side_effect = lambda key: {
+            'custom_engines': custom_engines,
+            'engine_preferences': {},
+        }.get(key)
+
+        primary_class = get_engine_class('Primary Custom')
+        fallback_class = get_engine_class('Fallback Custom')
+
+        self.assertIsNot(primary_class, fallback_class)
+        self.assertEqual('Primary Custom', primary_class.name)
+        self.assertEqual('Fallback Custom', fallback_class.name)
+
+    @patch(f'{module_name}.get_translator')
+    @patch(f'{module_name}.get_engine_class')
+    @patch(f'{module_name}.get_config')
+    def test_builds_configured_fallback_engine(
+            self, mock_get_config, mock_get_engine_class,
+            mock_get_translator):
+        config = mock_get_config.return_value
+        config.get.side_effect = lambda key: {
+            'fallback_engine': 'Fallback',
+            'fallback_refusal_keywords': ['cannot translate', '无法翻译'],
+            'log_translation': False,
+        }.get(key)
+        primary = Mock()
+        primary.name = 'Primary'
+        primary.source_lang = 'English'
+        primary.target_lang = 'Chinese'
+        primary.free = False
+        primary.token_limit = 0
+        fallback_class = Mock()
+        fallback = Mock()
+        fallback.free = False
+        fallback.token_limit = 0
+        mock_get_engine_class.return_value = fallback_class
+        mock_get_translator.return_value = fallback
+
+        translation = get_translation(primary)
+
+        mock_get_engine_class.assert_called_once_with('Fallback')
+        mock_get_translator.assert_called_once_with(fallback_class)
+        fallback.set_source_lang.assert_called_once_with('English')
+        fallback.set_target_lang.assert_called_once_with('Chinese')
+        self.assertIs(fallback, translation.fallback_translator)
+        self.assertEqual(
+            ['cannot translate', '无法翻译'],
+            translation.refusal_keywords)
+
+    def test_factory_uses_paid_fallback_limit_for_free_primary(self):
+        translation, _, _ = self.build_translation_with_limits(
+            primary_free=True, primary_limit=0,
+            fallback_free=False, fallback_limit=120)
+
+        self.assertEqual(120, translation.token_limit)
+
+    def test_factory_uses_paid_primary_limit_for_free_fallback(self):
+        translation, _, _ = self.build_translation_with_limits(
+            primary_free=False, primary_limit=220,
+            fallback_free=True, fallback_limit=0)
+
+        self.assertEqual(220, translation.token_limit)
+
+    def test_factory_uses_minimum_positive_limit_when_both_are_paid(self):
+        translation, _, _ = self.build_translation_with_limits(
+            primary_free=False, primary_limit=300,
+            fallback_free=False, fallback_limit=125)
+
+        self.assertEqual(125, translation.token_limit)
+
+    def test_factory_ignores_unlimited_paid_participant(self):
+        translation, _, _ = self.build_translation_with_limits(
+            primary_free=False, primary_limit=0,
+            fallback_free=False, fallback_limit=125)
+
+        self.assertEqual(125, translation.token_limit)
+
+    def test_factory_is_unlimited_when_all_paid_participants_are_unlimited(self):
+        translation, _, _ = self.build_translation_with_limits(
+            primary_free=False, primary_limit=0,
+            fallback_free=False, fallback_limit=0)
+
+        self.assertEqual(0, translation.token_limit)
+
+    def test_paid_fallback_usage_reaches_limit_for_free_primary(self):
+        translation, _, fallback = self.build_translation_with_limits(
+            primary_free=True, primary_limit=0,
+            fallback_free=False, fallback_limit=10)
+        fallback.consume_token_usage.return_value = SimpleNamespace(
+            input_tokens=6, output_tokens=5, total_tokens=11,
+            estimated=False)
+
+        translation.record_token_usage(fallback, 'source', 'translation')
+
+        self.assertEqual(10, translation.token_limit)
+        self.assertTrue(translation.token_usage['reached'])
+
+    @patch(f'{module_name}.get_translator')
+    @patch(f'{module_name}.get_engine_class')
+    @patch(f'{module_name}.get_config')
+    def test_ignores_fallback_when_it_matches_primary(
+            self, mock_get_config, mock_get_engine_class,
+            mock_get_translator):
+        config = mock_get_config.return_value
+        config.get.side_effect = lambda key: {
+            'fallback_engine': 'Primary',
+            'fallback_refusal_keywords': ['cannot translate'],
+            'log_translation': False,
+        }.get(key)
+        primary = Mock()
+        primary.name = 'Primary'
+        primary.token_limit = 0
+
+        translation = get_translation(primary)
+
+        mock_get_engine_class.assert_not_called()
+        mock_get_translator.assert_not_called()
+        self.assertIsNone(translation.fallback_translator)

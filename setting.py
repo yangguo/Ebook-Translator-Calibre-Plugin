@@ -1,6 +1,7 @@
 import re
 import os
 import os.path
+from threading import Lock
 
 from qt.core import (  # type: ignore
     Qt, QLabel, QDialog, QWidget, QLineEdit, QPushButton, QPlainTextEdit,
@@ -28,6 +29,46 @@ from .components import (
 load_translations()  # type: ignore
 
 
+class ModelFetchState:
+    def __init__(self):
+        self.requests = []
+
+    def begin(self, manual=False):
+        self.requests.append(manual)
+
+    def finish(self, success):
+        manual = self.requests.pop(0)
+        return not success and manual
+
+
+class EngineConfigBindings:
+    def __init__(self, current_engine):
+        self.current_engine = current_engine
+
+    def connect(self, signal, key, transform=None):
+        def update(value):
+            if transform is not None:
+                value = transform(value)
+            self.current_engine().config.update(**{key: value})
+        signal.connect(update)
+
+    @staticmethod
+    def set_value(widget, value):
+        was_blocked = widget.blockSignals(True)
+        try:
+            widget.setValue(value)
+        finally:
+            widget.blockSignals(was_blocked)
+
+    @staticmethod
+    def set_checked(widget, checked):
+        was_blocked = widget.blockSignals(True)
+        try:
+            widget.setChecked(checked)
+        finally:
+            widget.blockSignals(was_blocked)
+
+
 class ModelWorker(QObject):
     start = pyqtSignal(object)
     success = pyqtSignal(bool, str)
@@ -36,7 +77,19 @@ class ModelWorker(QObject):
     def __init__(self):
         QObject.__init__(self)
         self.log = log
+        self._pending_lock = Lock()
+        self._pending_requests = 0
         self.start.connect(self.get_models)
+
+    @property
+    def on_working(self):
+        with self._pending_lock:
+            return self._pending_requests > 0
+
+    def request(self, engine_class):
+        with self._pending_lock:
+            self._pending_requests += 1
+        self.start.emit(engine_class)
 
     @pyqtSlot(object)
     def get_models(self, engine_class):
@@ -50,7 +103,16 @@ class ModelWorker(QObject):
             error = traceback_error()
             self.log.error('Failed to fetch models: %s' % error)
             self.success.emit(False, error)
-        self.finished.emit()
+        finally:
+            with self._pending_lock:
+                if self._pending_requests > 0:
+                    self._pending_requests -= 1
+            self.finished.emit()
+
+
+def restore_model_fetch_control(control, worker):
+    if not worker.on_working:
+        control.setDisabled(False)
 
 
 def layout_scroll_area(name):
@@ -83,13 +145,16 @@ def layout_scroll_area(name):
 class TranslationSetting(QDialog):
     save_config = pyqtSignal(int)
     fetch_models = pyqtSignal()
-    model_thread = QThread()
 
     def __init__(self, plugin, parent, icon):
         QDialog.__init__(self, parent)
+        self.model_thread = QThread(self)
+        self._pending_done_result = None
+        self._done_completed = False
         self.plugin = plugin
         self.icon = icon
         self.alert = AlertMessage(self)
+        self.model_fetch_state = ModelFetchState()
 
         self.config = get_config()
         self.current_engine = get_engine_class()
@@ -97,9 +162,10 @@ class TranslationSetting(QDialog):
         self.model_worker = ModelWorker()
         self.model_worker.moveToThread(self.model_thread)
         self.model_thread.finished.connect(self.model_worker.deleteLater)
-        self.model_thread.start()
 
         self.main_layout()
+        self.model_worker.finished.connect(self._complete_pending_done)
+        self.model_thread.start()
 
     def _divider(self):
         divider = QFrame()
@@ -135,7 +201,9 @@ class TranslationSetting(QDialog):
             save_button = self.findChild(QPushButton, 'engine')
             save_button.setDisabled(disabled)
         self.model_worker.start.connect(lambda: disable_button(True))
-        self.model_worker.finished.connect(lambda: disable_button(False))
+        self.model_worker.finished.connect(
+            lambda: restore_model_fetch_control(
+                self.findChild(QPushButton, 'engine'), self.model_worker))
 
         def change_tab_index(index):
             self.config.refresh()
@@ -405,19 +473,25 @@ class TranslationSetting(QDialog):
 
         # Translate Engine
         engine_group = QGroupBox(_('Translation Engine'))
-        engine_layout = QHBoxLayout(engine_group)
+        engine_layout = QGridLayout(engine_group)
         engine_list = EngineList(self.current_engine.name)
+        fallback_list = EngineList()
         engine_test = QPushButton(_('Test'))
         manage_engine = QPushButton(_('Custom'))
-        engine_layout.addWidget(engine_list, 1)
-        engine_layout.addWidget(engine_test)
-        engine_layout.addWidget(manage_engine)
+        engine_layout.addWidget(QLabel(_('Primary Engine')), 0, 0)
+        engine_layout.addWidget(engine_list, 0, 1)
+        engine_layout.addWidget(engine_test, 0, 2)
+        engine_layout.addWidget(manage_engine, 0, 3)
+        engine_layout.addWidget(QLabel(_('Fallback Engine')), 1, 0)
+        engine_layout.addWidget(fallback_list, 1, 1, 1, 3)
+        engine_layout.setColumnStretch(1, 1)
         layout.addWidget(engine_group)
 
         self.model_worker.start.connect(
             lambda: engine_group.setDisabled(True))
         self.model_worker.finished.connect(
-            lambda: engine_group.setDisabled(False))
+            lambda: restore_model_fetch_control(
+                engine_group, self.model_worker))
 
         # Using Tip
         self.tip_group = QGroupBox(_('Usage Tip'))
@@ -443,6 +517,21 @@ class TranslationSetting(QDialog):
 
         self.api_keys.textChanged.connect(lambda: auto_change.setVisible(
             len(self.api_keys.toPlainText().strip().split('\n')) > 1))
+
+        # Fallback rules
+        fallback_group = QGroupBox(_('Fallback Rules'))
+        fallback_layout = QVBoxLayout(fallback_group)
+        fallback_tip = QLabel(_(
+            'Switch to the fallback engine when the primary engine fails or '
+            'its response contains any of these phrases. One phrase per line.'))
+        fallback_tip.setWordWrap(True)
+        fallback_layout.addWidget(fallback_tip)
+        self.fallback_refusal_keywords = QPlainTextEdit()
+        self.fallback_refusal_keywords.setFixedHeight(100)
+        self.fallback_refusal_keywords.setPlainText('\n'.join(
+            self.config.get('fallback_refusal_keywords') or []))
+        fallback_layout.addWidget(self.fallback_refusal_keywords)
+        layout.addWidget(fallback_group)
 
         # preferred Language
         language_group = QGroupBox(_('Preferred Language'))
@@ -476,22 +565,35 @@ class TranslationSetting(QDialog):
 
         # Abort Translation
         abort_translation_group = QGroupBox(_('Abort Translation'))
-        abort_translation_layout = QHBoxLayout(abort_translation_group)
+        abort_translation_layout = QFormLayout(abort_translation_group)
         max_error_count = QSpinBox()
         max_error_count.setMinimum(0)
-        abort_translation_layout.addWidget(QLabel(_('Max errors')))
-        abort_translation_layout.addWidget(max_error_count)
-        abort_translation_layout.addWidget(QLabel(
-            _('The number of consecutive errors to abort translation.')), 1)
+        max_error_count.setToolTip(
+            _('The number of consecutive errors to abort translation.'))
+        abort_translation_layout.addRow(_('Max errors'), max_error_count)
+        token_limit = QSpinBox()
+        token_limit.setRange(0, 2147483647)
+        token_limit.setSpecialValueText(_('Unlimited'))
+        token_limit.setToolTip(_(
+            'Input and output tokens are counted together. The current '
+            'request may exceed this soft limit; no new request starts '
+            'afterward. A value of 0 means unlimited. Limited tasks use one '
+            'request at a time.'))
+        abort_translation_layout.addRow(
+            _('Soft token limit per task'), token_limit)
         layout.addWidget(abort_translation_group)
 
         self.disable_wheel_event(max_error_count)
+        self.disable_wheel_event(token_limit)
+        self.apply_form_layout_policy(abort_translation_layout)
 
         self.apply_form_layout_policy(request_layout)
         self.disable_wheel_event(concurrency_limit)
         self.disable_wheel_event(request_attempt)
         self.disable_wheel_event(request_interval)
         self.disable_wheel_event(request_timeout)
+
+        config_bindings = EngineConfigBindings(lambda: self.current_engine)
 
         # GenAI Setting
         genai_group = QGroupBox(_('Fine-tuning'))
@@ -568,11 +670,21 @@ class TranslationSetting(QDialog):
         sampling_btn_group.buttonClicked.connect(
             lambda button: self.current_engine.config
             .update(sampling=labels[button]))
+        config_bindings.connect(
+            temperature_value.valueChanged, 'temperature',
+            lambda value: round(value, 1))
+        config_bindings.connect(
+            top_p_value.valueChanged, 'top_p',
+            lambda value: round(value, 1))
+        config_bindings.connect(top_k_value.valueChanged, 'top_k')
+        config_bindings.connect(stream_enabled.toggled, 'stream')
 
         layout.addWidget(genai_group)
 
         # Setup genAI model
         def init_ai_models(model=None):
+            if self.model_worker.on_working:
+                return
             if not issubclass(self.current_engine, GenAI):
                 return
             try:
@@ -607,7 +719,7 @@ class TranslationSetting(QDialog):
             lambda model: self.current_engine.config.update(
                 model=model.strip()))
 
-        def fetch_ai_models():
+        def fetch_ai_models(manual=False):
             try:
                 genai_model_list.currentTextChanged.disconnect()
             except TypeError:
@@ -618,11 +730,12 @@ class TranslationSetting(QDialog):
             genai_model_list.setDisabled(True)
             genai_model_input.setVisible(False)
             self.current_engine.set_config(self.get_engine_config())
-            self.model_worker.start.emit(self.current_engine)
+            self.model_fetch_state.begin(manual)
+            self.model_worker.request(self.current_engine)
 
         def manual_fetch_ai_models():
             if self.api_keys.toPlainText().strip() != '':
-                fetch_ai_models()
+                fetch_ai_models(manual=True)
             else:
                 self.alert.pop(_('You need to provide an API key to proceed.'))
         genai_model_refresh.clicked.connect(manual_fetch_ai_models)
@@ -639,7 +752,7 @@ class TranslationSetting(QDialog):
 
         def handle_worker_status(success, message=''):
             genai_model_refresh.setVisible(not success)
-            if not success:
+            if self.model_fetch_state.finish(success):
                 error_dialog(self, _("Can't fetch model list"), _(
                     "Can't fetch model list, please check and try again."),
                     message, show=True)
@@ -656,7 +769,6 @@ class TranslationSetting(QDialog):
             top_p.setVisible(not is_gemini)
             # Temperature range
             is_chatgpt = issubclass(self.current_engine, ChatgptTranslate)
-            temperature_value.setRange(0, 2 if is_chatgpt else 1)
             # Prompt
             self.genai_prompt.setPlaceholderText(self.current_engine.prompt)
             self.genai_prompt.setPlainText(
@@ -681,28 +793,28 @@ class TranslationSetting(QDialog):
                 sampling = config.get('sampling', self.current_engine.sampling)
                 btn_id = self.current_engine.samplings.index(sampling)
                 sampling_btn_group.button(btn_id).setChecked(True)
-            temperature_value.setValue(
-                config.get('temperature', self.current_engine.temperature))
-            temperature_value.valueChanged.connect(
-                lambda value: config.update(temperature=round(value, 1)))
-            top_p_value.setValue(
+            temperature_blocked = temperature_value.blockSignals(True)
+            try:
+                temperature_value.setRange(0, 2 if is_chatgpt else 1)
+                temperature_value.setValue(config.get(
+                    'temperature', self.current_engine.temperature))
+            finally:
+                temperature_value.blockSignals(temperature_blocked)
+            config_bindings.set_value(
+                top_p_value,
                 config.get('top_p', self.current_engine.top_p))
-            top_p_value.valueChanged.connect(
-                lambda value: config.update(top_p=round(value, 1)))
             top_k.setVisible(False)
             top_k_value.setVisible(False)
             if not issubclass(self.current_engine, ChatgptTranslate):
                 top_k.setVisible(True)
                 top_k_value.setVisible(True)
-                top_k_value.setValue(
+                config_bindings.set_value(
+                    top_k_value,
                     config.get('top_k', self.current_engine.top_k))
-                top_k_value.valueChanged.connect(
-                    lambda value: config.update(top_k=value))
             # Stream
-            stream_enabled.setChecked(
+            config_bindings.set_checked(
+                stream_enabled,
                 config.get('stream', self.current_engine.stream))
-            stream_enabled.toggled.connect(
-                lambda checked: config.update(stream=checked))
             genai_group.setVisible(True)
 
         def choose_default_engine(index):
@@ -731,38 +843,80 @@ class TranslationSetting(QDialog):
             value = config.get('concurrency_limit')
             if value is None:
                 value = self.current_engine.concurrency_limit
-            concurrency_limit.setValue(value)
+            config_bindings.set_value(concurrency_limit, value)
             value = config.get('request_interval')
             if value is None:
                 value = self.current_engine.request_interval
-            request_interval.setValue(float(value))
+            config_bindings.set_value(request_interval, float(value))
             value = config.get('request_attempt')
             if value is None:
                 value = self.current_engine.request_attempt
-            request_attempt.setValue(value)
+            config_bindings.set_value(request_attempt, value)
             value = config.get('request_timeout')
             if value is None:
                 value = self.current_engine.request_timeout
-            request_timeout.setValue(float(value))
+            config_bindings.set_value(request_timeout, float(value))
             value = config.get('max_error_count')
             if value is None:
                 value = self.current_engine.max_error_count
-            max_error_count.setValue(value)
-            concurrency_limit.valueChanged.connect(
-                lambda value: config.update(concurrency_limit=value))
-            request_interval.valueChanged.connect(
-                lambda value: config.update(request_interval=round(value, 1)))
-            request_attempt.valueChanged.connect(
-                lambda value: config.update(request_attempt=value))
-            request_timeout.valueChanged.connect(
-                lambda value: config.update(request_timeout=round(value, 1)))
-            max_error_count.valueChanged.connect(
-                lambda value: config.update(max_error_count=value))
+            config_bindings.set_value(max_error_count, value)
+            value = config.get('token_limit')
+            if value is None:
+                value = self.current_engine.token_limit
+            config_bindings.set_value(token_limit, value)
+            token_limit.setDisabled(self.current_engine.free)
             # Show GenAI preferences
             genai_group.setVisible(False)
             if issubclass(self.current_engine, GenAI):
                 genai_group.setVisible(True)
                 show_genai_preferences(config)
+
+            refresh_fallback_engine_list()
+
+        def choose_fallback_engine(index):
+            engine_name = fallback_list.itemData(index)
+            if engine_name == self.current_engine.name:
+                engine_name = None
+                fallback_list.setCurrentIndex(0)
+            self.config.update(fallback_engine=engine_name)
+            fallback_group.setEnabled(engine_name is not None)
+
+        def refresh_fallback_engine_list():
+            selected = self.config.get('fallback_engine')
+            if selected == self.current_engine.name:
+                selected = None
+                self.config.update(fallback_engine=None)
+            fallback_list.blockSignals(True)
+            fallback_list.refresh()
+            fallback_list.insertItem(0, _('None'), None)
+            for item_index in range(1, fallback_list.count()):
+                item = fallback_list.model().item(item_index)
+                if item is not None:
+                    item.setEnabled(
+                        fallback_list.itemData(item_index) !=
+                        self.current_engine.name)
+            selected_index = fallback_list.findData(selected)
+            if selected_index < 0:
+                selected = None
+                selected_index = 0
+                self.config.update(fallback_engine=None)
+            fallback_list.setCurrentIndex(selected_index)
+            fallback_list.blockSignals(False)
+            fallback_group.setEnabled(selected is not None)
+
+        fallback_list.currentIndexChanged.connect(choose_fallback_engine)
+        config_bindings.connect(
+            concurrency_limit.valueChanged, 'concurrency_limit')
+        config_bindings.connect(
+            request_interval.valueChanged, 'request_interval',
+            lambda value: round(value, 1))
+        config_bindings.connect(
+            request_attempt.valueChanged, 'request_attempt')
+        config_bindings.connect(
+            request_timeout.valueChanged, 'request_timeout',
+            lambda value: round(value, 1))
+        config_bindings.connect(max_error_count.valueChanged, 'max_error_count')
+        config_bindings.connect(token_limit.valueChanged, 'token_limit')
         choose_default_engine(engine_list.findData(self.current_engine.name))
         engine_list.currentIndexChanged.connect(choose_default_engine)
 
@@ -775,6 +929,7 @@ class TranslationSetting(QDialog):
             choose_default_engine(index)
             engine_list.setCurrentIndex(index)
             engine_list.currentIndexChanged.connect(choose_default_engine)
+            refresh_fallback_engine_list()
 
         def manage_custom_translation_engine():
             manager = ManageCustomEngine(self)
@@ -1336,6 +1491,15 @@ class TranslationSetting(QDialog):
 
     def update_engine_config(self):
         config = self.get_engine_config()
+        fallback_engine = self.config.get('fallback_engine')
+        if fallback_engine == self.current_engine.name:
+            fallback_engine = None
+        self.config.update(fallback_engine=fallback_engine)
+        refusal_keywords = [
+            phrase.strip()
+            for phrase in self.fallback_refusal_keywords.toPlainText()
+            .split('\n') if phrase.strip()]
+        self.config.update(fallback_refusal_keywords=refusal_keywords)
         # Do not update directly as you may get default preferences!
         engine_config = self.config.get('engine_preferences') or {}
         engine_config = engine_config.copy()
@@ -1460,7 +1624,27 @@ class TranslationSetting(QDialog):
             QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         layout.setLabelAlignment(Qt.AlignRight)
 
-    def done(self, result):
+    @pyqtSlot()
+    def _complete_pending_done(self):
+        if self._pending_done_result is None or self.model_worker.on_working:
+            return
+        result = self._pending_done_result
+        self._pending_done_result = None
+        self._finalize_done(result)
+
+    def _finalize_done(self, result):
+        if self._done_completed:
+            return
         self.model_thread.quit()
         self.model_thread.wait()
+        self._done_completed = True
         QDialog.done(self, result)
+
+    def done(self, result):
+        if self._done_completed:
+            return
+        if self.model_worker.on_working:
+            if self._pending_done_result is None:
+                self._pending_done_result = result
+            return
+        self._finalize_done(result)

@@ -126,10 +126,9 @@ class ChatgptBatchTranslationWorker(QObject):
 
 
 class ChatgptBatchTranslationManager(QDialog):
-    batch_thread = QThread()
-
     def __init__(self, translator, cache, table, parent=None):
         QDialog.__init__(self, parent=parent)
+        self.batch_thread = QThread(self)
         self.setWindowTitle(_('ChatGPT Batch Translation'))
         self.setMinimumWidth(500)
         self.setMinimumHeight(300)
@@ -143,7 +142,6 @@ class ChatgptBatchTranslationManager(QDialog):
         self.batch_worker = ChatgptBatchTranslationWorker(translator)
         self.batch_worker.moveToThread(self.batch_thread)
         self.batch_thread.finished.connect(self.batch_worker.deleteLater)
-        self.batch_thread.start()
 
         self.stack = QStackedLayout(self)
         self.stack.setContentsMargins(100, 30, 30, 30)
@@ -189,10 +187,11 @@ class ChatgptBatchTranslationManager(QDialog):
             self.cache.update_paragraph(paragraph)
         self.batch_worker.paragraph_sig.connect(apply_paragraph)
 
+        self.batch_worker.finished.connect(lambda: self.done(0))
+
+        self.batch_thread.start()
         if self.batch_id is not None:
             self.batch_worker.check.emit()
-
-        self.batch_worker.finished.connect(lambda: self.done(0))
 
     def layout_create(self):
         title = QLabel(_('Create a new batch translation'))
@@ -320,11 +319,17 @@ class ChatgptBatchTranslationManager(QDialog):
 
     def changeEvent(self, event):
         if event.type() == QEvent.ActivationChange and self.isActiveWindow():
-            self.parent().raise_()
+            parent = self.parent()
+            if parent is not None:
+                parent.raise_()
 
     def done(self, reason):
+        self.batch_thread.quit()
+        self.batch_thread.wait()
         QDialog.done(self, reason)
-        self.parent().raise_()
+        parent = self.parent()
+        if parent is not None:
+            parent.raise_()
 
     def set_form_layout_policy(self, layout):
         layout.setFieldGrowthPolicy(

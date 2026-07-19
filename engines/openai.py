@@ -41,7 +41,8 @@ class ChatgptTranslate(GenAI):
         'Websites\' URLs/addresses should be preserved as is in the '
         'translation\'s output. Do not omit any part of the content, even if '
         'it seems unimportant. RESPOND ONLY with the translation text, no '
-        'formatting, no explanations, no additional commentary whatsoever. ')
+        'formatting, no explanations, no additional commentary whatsoever. '
+        + GenAI.literal_person_name_rule)
 
     samplings = ['temperature', 'top_p']
     sampling = 'temperature'
@@ -100,6 +101,8 @@ class ChatgptTranslate(GenAI):
         }
         if self.stream:
             body.update(stream=True)
+            if urlsplit(self.endpoint or '').hostname == 'api.openai.com':
+                body.update(stream_options={'include_usage': True})
         sampling_value = getattr(self, self.sampling)
         body.update({self.sampling: sampling_value})
         return json.dumps(body)
@@ -110,6 +113,7 @@ class ChatgptTranslate(GenAI):
         # Parse JSON response with robust schema handling
         try:
             data = json.loads(response)
+            self._capture_token_usage(data)
             # Handle different response schemas
             if 'choices' in data and len(data['choices']) > 0:
                 choice = data['choices'][0]
@@ -154,6 +158,7 @@ class ChatgptTranslate(GenAI):
                     break
                 try:
                     data = json.loads(chunk)
+                    self._capture_token_usage(data)
                     # Handle different streaming response schemas
                     if 'choices' in data and len(data['choices']) > 0:
                         choice = data['choices'][0]
@@ -179,6 +184,17 @@ class ChatgptTranslate(GenAI):
                 except json.JSONDecodeError:
                     # Skip malformed JSON chunks
                     continue
+
+    def _capture_token_usage(self, data):
+        usage = self._get_token_usage(data, 'usage')
+        if not usage:
+            return
+        self.set_token_usage(
+            input_tokens=usage.get(
+                'prompt_tokens', usage.get('input_tokens')),
+            output_tokens=usage.get(
+                'completion_tokens', usage.get('output_tokens')),
+            total_tokens=usage.get('total_tokens'))
 
 
 class ChatgptBatchTranslate:

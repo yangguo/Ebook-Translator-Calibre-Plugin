@@ -14,6 +14,7 @@ from .utils import log, sep, trim, dummy, traceback_error
 from .config import get_config
 from .exception import TranslationFailed, TranslationCanceled
 from .handler import Handler
+from .token_usage import TokenCounter, TokenUsage, token_estimate
 
 
 load_translations()  # type: ignore
@@ -72,9 +73,14 @@ class ProgressBar:
 
 
 class Translation:
-    def __init__(self, translator, glossary):
+    def __init__(self, translator, glossary, fallback_translator=None,
+                 refusal_keywords=None, token_limit=0):
         self.translator = translator
         self.glossary = glossary
+        self.fallback_translator = fallback_translator
+        self.refusal_keywords = [
+            keyword.strip().casefold()
+            for keyword in (refusal_keywords or []) if keyword.strip()]
 
         self.fresh = False
         self.batch = False
@@ -83,10 +89,27 @@ class Translation:
         self.streaming = dummy
         self.callback = dummy
         self.cancel_request = dummy
+        self.token_usage_callback = dummy
 
         self.total = 0
         self.progress_bar = ProgressBar()
         self.abort_count = 0
+        token_engines = [translator]
+        if fallback_translator is not None:
+            token_engines.append(fallback_translator)
+        self.token_tracking = any(
+            getattr(engine, 'free', False) is not True
+            for engine in token_engines)
+        self.token_counter = TokenCounter(
+            token_limit if self.token_tracking else 0)
+
+    @property
+    def token_limit(self):
+        return self.token_counter.limit
+
+    @property
+    def token_usage(self):
+        return self.token_counter.snapshot()
 
     def set_fresh(self, fresh):
         self.fresh = fresh
@@ -109,12 +132,115 @@ class Translation:
     def set_cancel_request(self, cancel_request):
         self.cancel_request = cancel_request
 
+    def set_token_usage_callback(self, callback):
+        self.token_usage_callback = callback
+
+    def record_token_usage(self, translator, input_text, output_text=''):
+        if getattr(translator, 'free', False) is True:
+            return self.token_usage
+        consume = getattr(translator, 'consume_token_usage', None)
+        usage = consume(output_text) if callable(consume) else None
+        if usage is not None:
+            try:
+                usage = TokenUsage(
+                    usage.input_tokens, usage.output_tokens,
+                    usage.total_tokens, bool(usage.estimated))
+            except (AttributeError, TypeError, ValueError):
+                usage = None
+        if usage is not None and usage.estimated \
+                and usage.input_tokens == 0:
+            input_tokens = token_estimate(input_text)
+            usage = TokenUsage(
+                input_tokens, usage.output_tokens,
+                input_tokens + usage.output_tokens, True)
+        if usage is None:
+            input_tokens = token_estimate(input_text)
+            output_tokens = token_estimate(output_text)
+            usage = TokenUsage(
+                input_tokens, output_tokens,
+                input_tokens + output_tokens, True)
+        snapshot = self.token_counter.add(usage)
+        self.token_usage_callback(snapshot)
+        return snapshot
+
     def need_stop(self):
         # Cancel the request if there are more than max continuous errors.
         return self.translator.max_error_count > 0 and \
             self.abort_count >= self.translator.max_error_count
 
-    def translate_text(self, row, text, retry=0, interval=0):
+    def _is_refusal(self, translation):
+        content = translation.casefold()
+        return any(keyword in content for keyword in self.refusal_keywords)
+
+    def _translate_with(self, translator, text, check_refusal=True):
+        translation = ''
+        usage_recorded = False
+        try:
+            result = translator.translate(text)
+            if isinstance(result, GeneratorType):
+                chunks = []
+                try:
+                    for chunk in result:
+                        chunks.append(chunk)
+                finally:
+                    translation = ''.join(chunks)
+                    self.record_token_usage(translator, text, translation)
+                    usage_recorded = True
+            else:
+                translation = result
+                self.record_token_usage(translator, text, translation)
+                usage_recorded = True
+            if not translation or not translation.strip():
+                raise TranslationFailed(
+                    _('The translation engine returned an empty result.'))
+            if check_refusal and self._is_refusal(translation):
+                raise TranslationFailed(_(
+                    'The translation engine refused to translate the content.'))
+            return translation
+        except TranslationCanceled:
+            raise
+        except Exception:
+            if not usage_recorded:
+                self.record_token_usage(translator, text, translation)
+            raise
+
+    def _translate_once(self, text):
+        if self.fallback_translator is None:
+            translation = ''
+            try:
+                translation = self.translator.translate(text)
+                if isinstance(translation, GeneratorType):
+                    translation = self._track_stream_usage(
+                        translation, self.translator, text)
+                else:
+                    self.record_token_usage(
+                        self.translator, text, translation)
+                return translation, self.translator
+            except TranslationCanceled:
+                raise
+            except Exception:
+                self.record_token_usage(self.translator, text, translation)
+                raise
+
+        try:
+            return self._translate_with(self.translator, text), self.translator
+        except TranslationCanceled:
+            raise
+        except Exception as primary_error:
+            if self.token_usage['reached']:
+                raise TranslationCanceled(_('Translation canceled.'))
+            try:
+                translation = self._translate_with(
+                    self.fallback_translator, text, check_refusal=False)
+                return translation, self.fallback_translator
+            except TranslationCanceled:
+                raise
+            except Exception as fallback_error:
+                raise TranslationFailed(
+                    'Primary engine: {}\nFallback engine: {}'.format(
+                        primary_error, fallback_error))
+
+    def _translate_text(self, row, text, retry=0, interval=0):
         """Translation engine service error code documentation:
         * https://cloud.google.com/apis/design/errors
         * https://www.deepl.com/docs-api/api-access/error-handling/
@@ -122,14 +248,17 @@ class Translation:
         * https://ai.youdao.com/DOCSIRMA/html/trans/api/wbfy/index.html
         * https://api.fanyi.baidu.com/doc/21
         """
-        if self.cancel_request():
+        if self.cancel_request() or self.token_usage['reached']:
             raise TranslationCanceled(_('Translation canceled.'))
         try:
-            translation = self.translator.translate(text)
+            translation, translator = self._translate_once(text)
             self.abort_count = 0
-            return translation
+            return translation, translator
+        except TranslationCanceled:
+            raise
         except Exception as e:
-            if self.cancel_request() or self.need_stop():
+            if self.cancel_request() or self.need_stop() \
+                    or self.token_usage['reached']:
                 raise TranslationCanceled(_('Translation canceled.'))
             self.abort_count += 1
             message = _('Failed to retrieve data from translate engine API.')
@@ -150,10 +279,26 @@ class Translation:
             if self.translator.match_error(str(e)):
                 raise TranslationCanceled(_('Translation canceled.'))
             time.sleep(interval)
-            return self.translate_text(row, text, retry, interval)
+            return self._translate_text(row, text, retry, interval)
+
+    def translate_text(self, row, text, retry=0, interval=0):
+        translation, _ = self._translate_text(row, text, retry, interval)
+        return translation
+
+    def _track_stream_usage(self, stream, translator, input_text):
+        def tracked():
+            chunks = []
+            try:
+                for chunk in stream:
+                    chunks.append(chunk)
+                    yield chunk
+            finally:
+                self.record_token_usage(
+                    translator, input_text, ''.join(chunks))
+        return tracked()
 
     def translate_paragraph(self, paragraph):
-        if self.cancel_request():
+        if self.cancel_request() or self.token_usage['reached']:
             raise TranslationCanceled(_('Translation canceled.'))
         if paragraph.translation and not self.fresh:
             paragraph.is_cache = True
@@ -161,7 +306,7 @@ class Translation:
         self.streaming('')
         self.streaming(_('Translating...'))
         text = self.glossary.replace(paragraph.original)
-        translation = self.translate_text(paragraph.row, text)
+        translation, translator = self._translate_text(paragraph.row, text)
         # Process streaming text
         if isinstance(translation, GeneratorType):
             if self.total == 1:
@@ -181,10 +326,10 @@ class Translation:
         translation = self.glossary.restore(translation)
         paragraph.translation = translation.strip()
         # Apply aligment checking and processing.
-        if self.translator.merge_enabled:
-            paragraph.do_aligment(self.translator.separator)
-        paragraph.engine_name = self.translator.name
-        paragraph.target_lang = self.translator.get_target_lang()
+        if translator.merge_enabled:
+            paragraph.do_aligment(translator.separator)
+        paragraph.engine_name = translator.name
+        paragraph.target_lang = translator.get_target_lang()
         paragraph.is_cache = False
 
     def process_translation(self, paragraph):
@@ -211,6 +356,8 @@ class Translation:
     def handle(self, paragraphs=[]):
         start_time = time.time()
         char_count = 0
+        if self.token_tracking:
+            self.token_usage_callback(self.token_usage)
         for paragraph in paragraphs:
             self.total += 1
             char_count += len(paragraph.original)
@@ -225,19 +372,37 @@ class Translation:
             raise Exception(_('There is no content need to translate.'))
         self.progress_bar.load(self.total)
 
+        concurrency_limit = 1 if self.token_limit > 0 \
+            else self.translator.concurrency_limit
         handler = Handler(
-            paragraphs, self.translator.concurrency_limit,
+            paragraphs, concurrency_limit,
             self.translate_paragraph, self.process_translation,
-            self.translator.request_interval)
+            self.translator.request_interval,
+            should_stop=lambda: self.token_usage['reached'])
         handler.handle()
 
         self.log(sep())
+        usage = self.token_usage
+        if self.token_tracking:
+            approximation = ' ≈' if usage['estimated'] else ''
+            self.log(_(
+                'Token usage{}: input {}, output {}, total {}').format(
+                    approximation, usage['input_tokens'],
+                    usage['output_tokens'], usage['total_tokens']))
+        if usage['reached'] and handler.stopped_early:
+            message = _(
+                'Soft token limit reached ({}); translation stopped after '
+                'the current request.').format(usage['limit'])
+            self.log(message)
+            self.progress(1, message)
+            return False
         if self.batch and self.need_stop():
             raise Exception(_('Translation failed.'))
         consuming = round((time.time() - start_time) / 60, 2)
         self.log(_('Time consuming: {} minutes').format(consuming))
         self.log(_('Translation completed.'))
         self.progress(1, _('Translation completed.'))
+        return True
 
 
 def get_engine_class(engine_name=None):
@@ -250,7 +415,11 @@ def get_engine_class(engine_name=None):
     if engine_name in engines:
         engine_class = engines[engine_name]
     elif engine_name in custom_engines:
-        engine_class = CustomTranslate
+        # Each configured custom engine needs its own class-level state. This
+        # is especially important when primary and fallback engines are both
+        # custom definitions.
+        engine_class = type(
+            'ConfiguredCustomTranslate', (CustomTranslate,), {})
         engine_data = json.loads(custom_engines[engine_name])
         engine_class.set_engine_data(engine_data)
     else:
@@ -278,12 +447,36 @@ def get_translator(engine_class=None):
     return translator
 
 
+def effective_token_limit(*engines):
+    limits = []
+    for engine in engines:
+        if engine is None or getattr(engine, 'free', False) is True:
+            continue
+        try:
+            limit = int(getattr(engine, 'token_limit', 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if limit > 0:
+            limits.append(limit)
+    return min(limits) if limits else 0
+
+
 def get_translation(translator, log=None):
     config = get_config()
     glossary = Glossary(translator.placeholder)
     if config.get('glossary_enabled'):
         glossary.load_from_file(config.get('glossary_path'))
-    translation = Translation(translator, glossary)
-    if get_config().get('log_translation'):
+    fallback_translator = None
+    fallback_engine = config.get('fallback_engine')
+    if fallback_engine and fallback_engine != translator.name:
+        fallback_class = get_engine_class(fallback_engine)
+        fallback_translator = get_translator(fallback_class)
+        fallback_translator.set_source_lang(translator.source_lang)
+        fallback_translator.set_target_lang(translator.target_lang)
+    translation = Translation(
+        translator, glossary, fallback_translator,
+        config.get('fallback_refusal_keywords') or [],
+        effective_token_limit(translator, fallback_translator))
+    if config.get('log_translation'):
         translation.set_logging(log)
     return translation

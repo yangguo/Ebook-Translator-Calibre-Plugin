@@ -3,11 +3,12 @@ import re
 import json
 import shutil
 import sqlite3
-import sys
+import stat
 import os.path
 import tempfile
 from datetime import datetime
 from glob import glob
+from pathlib import Path
 
 from calibre.utils.localization import _  # type: ignore
 
@@ -16,6 +17,17 @@ from .config import get_config
 
 
 load_translations()  # type: ignore
+
+
+LEGACY_CACHE_DIRNAME = 'com.bookfere.Calibre.EbookTranslator'
+CACHE_COLUMNS = (
+    'id', 'md5', 'raw', 'original', 'ignored', 'attributes', 'page',
+    'translation', 'engine_name', 'target_lang')
+INFO_COLUMNS = ('key', 'value')
+CACHE_MIGRATION_VERSION = 1
+CACHE_DATABASE_VALID = 'valid'
+CACHE_DATABASE_INVALID = 'invalid'
+CACHE_DATABASE_ERROR = 'error'
 
 
 class Paragraph:
@@ -69,42 +81,392 @@ class Paragraph:
 
 
 def default_cache_path():
-    if sys.platform == 'win32':
-        # Use LOCALAPPDATA for Windows to avoid temp directory changes
-        local_appdata = os.environ.get('LOCALAPPDATA')
-        if local_appdata:
-            path = os.path.join(
-                local_appdata,
-                'calibre-cache',
-                'plugins',
-                'ebook-translator')
-        else:
-            # Fallback to user profile if LOCALAPPDATA is not available
-            path = os.path.join(
-                os.path.expanduser('~'),
-                'AppData',
-                'Local',
-                'calibre-cache',
-                'plugins',
-                'ebook-translator')
-    else:
-        # For macOS and Linux, keep using temp directory
-        path = os.path.join(
-            tempfile.gettempdir(), 'com.bookfere.Calibre.EbookTranslator')
+    from calibre.constants import cache_dir  # type: ignore
 
-    if not os.path.exists(path):
-        os.makedirs(path, exist_ok=True)
+    path = os.path.join(cache_dir(), 'plugins', 'ebook-translator')
+    os.makedirs(path, exist_ok=True)
     return path
+
+
+def _is_legacy_cache_path(path):
+    if os.path.islink(path):
+        return False
+    normalized = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+    legacy = os.path.normcase(os.path.normpath(os.path.abspath(
+        os.path.join(tempfile.gettempdir(), LEGACY_CACHE_DIRNAME))))
+    return normalized == legacy
+
+
+def _discover_legacy_cache_roots_status(configured_path=None):
+    candidates = []
+    if configured_path and _is_legacy_cache_path(configured_path):
+        candidates.append(configured_path)
+    candidates.append(os.path.join(tempfile.gettempdir(), LEGACY_CACHE_DIRNAME))
+
+    roots = []
+    seen = set()
+    completed = True
+    for candidate in candidates:
+        normalized = os.path.normpath(os.path.abspath(candidate))
+        identity = os.path.normcase(normalized)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        try:
+            metadata = os.lstat(normalized)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            completed = False
+            continue
+        if (not stat.S_ISDIR(metadata.st_mode)
+                or stat.S_ISLNK(metadata.st_mode)):
+            continue
+        roots.append(normalized)
+    return completed, roots
+
+
+def discover_legacy_cache_roots(configured_path=None):
+    return _discover_legacy_cache_roots_status(configured_path)[1]
+
+
+def _read_only_cache_database(path):
+    uri = Path(path).absolute().as_uri() + '?mode=ro'
+    return sqlite3.connect(uri, uri=True)
+
+
+def _single_column_unique_columns(connection, table):
+    table_info = connection.execute(
+        'PRAGMA table_info(%s)' % table).fetchall()
+    primary_key = sorted(
+        ((row[5], row[1]) for row in table_info if row[5]),
+        key=lambda item: item[0])
+    unique_columns = set()
+    if len(primary_key) == 1:
+        unique_columns.add(primary_key[0][1])
+
+    for index in connection.execute(
+            'PRAGMA index_list(%s)' % table).fetchall():
+        is_unique = bool(index[2])
+        is_partial = bool(index[4]) if len(index) > 4 else False
+        if not is_unique or is_partial:
+            continue
+        index_name = str(index[1]).replace('"', '""')
+        index_terms = [
+            row for row in connection.execute(
+                'PRAGMA index_xinfo("%s")' % index_name).fetchall()
+            if len(row) < 6 or row[5]]
+        if (len(index_terms) == 1
+                and index_terms[0][1] >= 0
+                and index_terms[0][2] is not None):
+            unique_columns.add(index_terms[0][2])
+    return unique_columns
+
+
+def _sqlite_error_status(error):
+    error_code = getattr(error, 'sqlite_errorcode', None)
+    if error_code is not None:
+        primary_code = error_code & 0xff
+        invalid_codes = {
+            getattr(sqlite3, 'SQLITE_CORRUPT', 11),
+            getattr(sqlite3, 'SQLITE_NOTADB', 26),
+        }
+        if primary_code in invalid_codes:
+            return CACHE_DATABASE_INVALID
+        return CACHE_DATABASE_ERROR
+
+    if isinstance(error, sqlite3.OperationalError):
+        return CACHE_DATABASE_ERROR
+    if isinstance(error, sqlite3.DatabaseError):
+        message = str(error).strip().casefold()
+        if message in {
+                'file is not a database',
+                'database disk image is malformed'}:
+            return CACHE_DATABASE_INVALID
+    return CACHE_DATABASE_ERROR
+
+
+def _cache_database_status(path):
+    try:
+        metadata = os.lstat(path)
+    except OSError:
+        return CACHE_DATABASE_ERROR
+    if not stat.S_ISREG(metadata.st_mode):
+        return CACHE_DATABASE_INVALID
+
+    connection = None
+    try:
+        connection = _read_only_cache_database(path)
+    except OSError:
+        return CACHE_DATABASE_ERROR
+    except sqlite3.DatabaseError as error:
+        return _sqlite_error_status(error)
+
+    try:
+        if connection.execute('PRAGMA quick_check').fetchone() != ('ok',):
+            return CACHE_DATABASE_INVALID
+        tables = {
+            row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {'cache', 'info'}.issubset(tables):
+            return CACHE_DATABASE_INVALID
+        cache_columns = tuple(
+            row[1] for row in connection.execute('PRAGMA table_info(cache)'))
+        info_columns = tuple(
+            row[1] for row in connection.execute('PRAGMA table_info(info)'))
+        if cache_columns != CACHE_COLUMNS or info_columns != INFO_COLUMNS:
+            return CACHE_DATABASE_INVALID
+        cache_unique = _single_column_unique_columns(connection, 'cache')
+        info_unique = _single_column_unique_columns(connection, 'info')
+        if not {'id', 'md5'}.issubset(cache_unique):
+            return CACHE_DATABASE_INVALID
+        if 'key' not in info_unique:
+            return CACHE_DATABASE_INVALID
+        return CACHE_DATABASE_VALID
+    except sqlite3.DatabaseError as error:
+        return _sqlite_error_status(error)
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def _valid_cache_database(path):
+    return _cache_database_status(path) == CACHE_DATABASE_VALID
+
+
+def _same_regular_file(path, identity):
+    try:
+        metadata = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(metadata.st_mode)
+        and (metadata.st_dev, metadata.st_ino) == identity)
+
+
+def _remove_created_staging(path, identity):
+    if not _same_regular_file(path, identity):
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _copy_cache_database_atomically(source, destination):
+    destination_dir = os.path.dirname(destination)
+    staging = None
+    staging_descriptor = None
+    staging_identity = None
+    source_connection = None
+    staging_connection = None
+    try:
+        if destination_dir:
+            os.makedirs(destination_dir, exist_ok=True)
+            directory_metadata = os.lstat(destination_dir)
+            if (not stat.S_ISDIR(directory_metadata.st_mode)
+                    or stat.S_ISLNK(directory_metadata.st_mode)):
+                return False
+
+        try:
+            os.lstat(destination)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        else:
+            return False
+
+        staging_descriptor, staging = tempfile.mkstemp(
+            prefix=os.path.basename(destination) + '.migrating.',
+            dir=destination_dir or '.')
+        staging_metadata = os.fstat(staging_descriptor)
+        if not stat.S_ISREG(staging_metadata.st_mode):
+            return False
+        staging_identity = (
+            staging_metadata.st_dev, staging_metadata.st_ino)
+
+        source_connection = _read_only_cache_database(source)
+        staging_connection = sqlite3.connect(staging)
+        source_connection.backup(staging_connection)
+        staging_connection.close()
+        staging_connection = None
+        os.fsync(staging_descriptor)
+
+        if not _same_regular_file(staging, staging_identity):
+            return False
+        if not _valid_cache_database(staging):
+            return False
+        if not _same_regular_file(staging, staging_identity):
+            return False
+        try:
+            os.lstat(destination)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        else:
+            return False
+        os.replace(staging, destination)
+        staging_identity = None
+        return True
+    except (OSError, sqlite3.DatabaseError):
+        return False
+    finally:
+        if source_connection is not None:
+            source_connection.close()
+        if staging_connection is not None:
+            staging_connection.close()
+        if staging_descriptor is not None:
+            os.close(staging_descriptor)
+        if staging is not None and staging_identity is not None:
+            _remove_created_staging(staging, staging_identity)
+
+
+def _merge_cache_database(source, destination):
+    if not _valid_cache_database(source):
+        return False
+
+    try:
+        destination_metadata = os.lstat(destination)
+    except FileNotFoundError:
+        return _copy_cache_database_atomically(source, destination)
+    except OSError:
+        return False
+    if not stat.S_ISREG(destination_metadata.st_mode):
+        return False
+
+    if not _valid_cache_database(destination):
+        return False
+
+    source_connection = None
+    destination_connection = None
+    try:
+        source_connection = _read_only_cache_database(source)
+        destination_connection = sqlite3.connect(destination)
+        destination_connection.execute('BEGIN')
+        placeholders = ', '.join(['?'] * len(CACHE_COLUMNS))
+        columns = ', '.join(CACHE_COLUMNS)
+        source_rows = source_connection.execute(
+            'SELECT %s FROM cache' % columns).fetchall()
+        for row in source_rows:
+            matches = destination_connection.execute(
+                'SELECT id, md5 FROM cache WHERE id=? OR md5=?',
+                (row[0], row[1])).fetchall()
+            if len(matches) > 1:
+                continue
+            if not matches:
+                destination_connection.execute(
+                    'INSERT INTO cache(%s) VALUES (%s) '
+                    'ON CONFLICT DO NOTHING' % (columns, placeholders), row)
+                continue
+            translation = row[7]
+            if translation is None or not str(translation).strip():
+                continue
+            match = matches[0]
+            destination_connection.execute(
+                'UPDATE cache '
+                'SET translation=?, engine_name=?, target_lang=? '
+                'WHERE id IS ? AND md5 IS ? '
+                "AND (translation IS NULL OR TRIM(translation)='')",
+                (translation, row[8], row[9], match[0], match[1]))
+
+        for row in source_connection.execute(
+                'SELECT key, value FROM info').fetchall():
+            destination_connection.execute(
+                'INSERT INTO info(key, value) VALUES (?, ?) '
+                'ON CONFLICT DO NOTHING', row)
+        destination_connection.commit()
+        return True
+    except (OSError, sqlite3.DatabaseError):
+        if destination_connection is not None:
+            try:
+                destination_connection.rollback()
+            except sqlite3.DatabaseError:
+                pass
+        return False
+    finally:
+        if source_connection is not None:
+            source_connection.close()
+        if destination_connection is not None:
+            destination_connection.close()
+
+
+def _legacy_cache_database_paths(root):
+    cache_root = os.path.join(root, 'cache')
+    try:
+        metadata = os.lstat(cache_root)
+    except FileNotFoundError:
+        return True, []
+    except OSError:
+        return False, []
+    if (not stat.S_ISDIR(metadata.st_mode)
+            or stat.S_ISLNK(metadata.st_mode)):
+        return True, []
+
+    try:
+        with os.scandir(cache_root) as entries:
+            paths = [
+                entry.path for entry in entries
+                if entry.name.endswith('.db')]
+    except OSError:
+        return False, []
+    return True, sorted(paths)
+
+
+def migrate_legacy_caches(destination_root, legacy_roots=None):
+    if legacy_roots is None:
+        completed, roots = _discover_legacy_cache_roots_status()
+    else:
+        completed, roots = True, legacy_roots
+    destination_cache = os.path.join(destination_root, 'cache')
+    destination_identity = os.path.normcase(
+        os.path.realpath(os.path.abspath(destination_root)))
+    seen = set()
+    for root in roots:
+        root_identity = os.path.normcase(
+            os.path.realpath(os.path.abspath(root)))
+        if root_identity in seen or root_identity == destination_identity:
+            continue
+        seen.add(root_identity)
+        enumerated, sources = _legacy_cache_database_paths(root)
+        if not enumerated:
+            completed = False
+            continue
+        for source in sources:
+            source_status = _cache_database_status(source)
+            if source_status == CACHE_DATABASE_INVALID:
+                continue
+            if source_status != CACHE_DATABASE_VALID:
+                completed = False
+                continue
+            destination = os.path.join(
+                destination_cache, os.path.basename(source))
+            if not _merge_cache_database(source, destination):
+                completed = False
+    return completed
 
 
 def custom_cache_path():
     config = get_config()
     path = config.get('cache_path')
-    if path and os.path.exists(path):
+    migration_version = config.get('cache_migration_version') or 0
+    if (path and os.path.exists(path)
+            and not _is_legacy_cache_path(path)):
+        if migration_version < CACHE_MIGRATION_VERSION:
+            config.save(cache_migration_version=CACHE_MIGRATION_VERSION)
         return path
-    path = default_cache_path()
-    config.save(cache_path=path)
-    return path
+
+    stable_path = default_cache_path()
+    if migration_version < CACHE_MIGRATION_VERSION:
+        migration_completed = migrate_legacy_caches(stable_path)
+        if migration_completed:
+            config.save(
+                cache_path=stable_path,
+                cache_migration_version=CACHE_MIGRATION_VERSION)
+    elif path != stable_path:
+        config.save(cache_path=stable_path)
+    return stable_path
 
 
 class TranslationCache:
@@ -121,10 +483,7 @@ class TranslationCache:
         self.identity = identity
         self.persistence = persistence
         self.file_path = self._path(identity)
-        # An interruption may occur, resulting in the cache size being less
-        # than 50,000 bytes. Therefore, we need to resave it again.
-        if os.path.exists(self.file_path) and self.size() > 50000:
-            self.fresh = False
+        cache_existed = os.path.exists(self.file_path)
         self.cache_only = False
         self.connection = sqlite3.connect(
             self.file_path, check_same_thread=False)
@@ -137,6 +496,9 @@ class TranslationCache:
             'target_lang DEFAULT NULL)')
         self.cursor.execute(
             'CREATE TABLE IF NOT EXISTS info(key UNIQUE, value)')
+        paragraph_count = self.cursor.execute(
+            'SELECT COUNT(*) FROM cache').fetchone()[0]
+        self.fresh = not cache_existed or paragraph_count == 0
 
     @classmethod
     def move(cls, dest):

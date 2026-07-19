@@ -86,6 +86,22 @@ class PreparationWorker(QObject):
     @pyqtSlot()
     def prepare_ebook_data(self):
         self.on_working = True
+        failed = False
+        cache_id = None
+        try:
+            cache_id = self._perform_work()
+        except Exception:
+            self.progress_detail.emit('\n' + traceback_error())
+            self.progress.emit(100)
+            failed = True
+        finally:
+            self.on_working = False
+        if failed:
+            self.close.emit(1)
+        elif cache_id is not None:
+            self.finished.emit(cache_id)
+
+    def _perform_work(self):
         input_path = self.ebook.get_input_path()
         element_handler = get_element_handler(
             self.engine_class.placeholder, self.engine_class.separator,
@@ -155,8 +171,7 @@ class PreparationWorker(QObject):
                 'Loading data from cache and preparing user interface...')
             time.sleep(0.1)
 
-        self.finished.emit(cache_id)
-        self.on_working = False
+        return cache_id
 
 
 class TranslationWorker(QObject):
@@ -168,6 +183,7 @@ class TranslationWorker(QObject):
     # error = pyqtSignal(str, str, str)
     streaming = pyqtSignal(object)
     callback = pyqtSignal(object)
+    token_usage = pyqtSignal(object)
 
     def __init__(self, engine_class, ebook):
         QObject.__init__(self)
@@ -178,6 +194,7 @@ class TranslationWorker(QObject):
         self.on_working = False
         self.canceled = False
         self.need_close = False
+        self.token_limit_reached = False
         self.translate.connect(self.translate_paragraphs)
         # self.finished.connect(lambda: self.set_canceled(False))
 
@@ -203,6 +220,19 @@ class TranslationWorker(QObject):
     def translate_paragraphs(self, paragraphs=[], fresh=False):
         """:fresh: retranslate all paragraphs."""
         self.on_working = True
+        self.token_limit_reached = False
+        try:
+            self._perform_work(paragraphs, fresh)
+        except Exception:
+            self.logging.emit(traceback_error(), True)
+        finally:
+            self.on_working = False
+            self.finished.emit()
+        if self.need_close:
+            time.sleep(0.5)
+            self.close.emit(0)
+
+    def _perform_work(self, paragraphs, fresh):
         self.start.emit()
         translator = get_translator(self.engine_class)
         translator.set_source_lang(self.source_lang)
@@ -213,13 +243,9 @@ class TranslationWorker(QObject):
             lambda text, error=False: self.logging.emit(text, error))
         translation.set_streaming(self.streaming.emit)
         translation.set_callback(self.callback.emit)
+        translation.set_token_usage_callback(self.token_usage.emit)
         translation.set_cancel_request(self.cancel_request)
-        translation.handle(paragraphs)
-        self.on_working = False
-        self.finished.emit()
-        if self.need_close:
-            time.sleep(0.5)
-            self.close.emit(0)
+        self.token_limit_reached = not translation.handle(paragraphs)
 
 
 class CreateTranslationProject(QDialog):
@@ -362,12 +388,12 @@ class AdvancedTranslation(QDialog):
     progress_bar = pyqtSignal()
     batch_translation = pyqtSignal()
 
-    preparation_thread = QThread()
-    trans_thread = QThread()
-    editor_thread = QThread()
-
     def __init__(self, plugin, parent, worker, ebook):
         QDialog.__init__(self, parent)
+
+        self.editor_thread = QThread(self)
+        self.trans_thread = QThread(self)
+        self.preparation_thread = QThread(self)
 
         self.ui_settings = plugin.ui_settings
         self.api = parent.current_db.new_api
@@ -377,6 +403,9 @@ class AdvancedTranslation(QDialog):
         self.config = get_config()
         self.alert = AlertMessage(self)
         self.footer = Footer()
+        self.token_usage_label = QLabel()
+        self.token_usage_label.setVisible(False)
+        self.footer.layout().insertWidget(0, self.token_usage_label)
         # self.error = JobError(self)
         self.current_engine = get_engine_class()
         self.cache = None
@@ -388,13 +417,11 @@ class AdvancedTranslation(QDialog):
         self.editor_worker = EditorWorker()
         self.editor_worker.moveToThread(self.editor_thread)
         self.editor_thread.finished.connect(self.editor_worker.deleteLater)
-        self.editor_thread.start()
 
         self.trans_worker = TranslationWorker(self.current_engine, self.ebook)
         self.trans_worker.close.connect(self.done)
         self.trans_worker.moveToThread(self.trans_thread)
         self.trans_thread.finished.connect(self.trans_worker.deleteLater)
-        self.trans_thread.start()
 
         self.preparation_worker = PreparationWorker(
             self.current_engine, self.ebook)
@@ -402,7 +429,6 @@ class AdvancedTranslation(QDialog):
         self.preparation_worker.moveToThread(self.preparation_thread)
         self.preparation_thread.finished.connect(
             self.preparation_worker.deleteLater)
-        self.preparation_thread.start()
 
         layout = QVBoxLayout(self)
 
@@ -416,27 +442,27 @@ class AdvancedTranslation(QDialog):
         def working_status():
             self.logging_text.clear()
             self.errors_text.clear()
+            self.token_usage_label.clear()
+            self.token_usage_label.setVisible(False)
         self.trans_worker.start.connect(working_status)
+
+        def show_token_usage(usage):
+            approximate = ' (%s)' % _('estimated') \
+                if usage['estimated'] else ''
+            text = _('Tokens: input {}, output {}, total {}').format(
+                usage['input_tokens'], usage['output_tokens'],
+                usage['total_tokens']) + approximate
+            if usage['limit'] > 0:
+                text += ' · ' + _('soft limit {}').format(usage['limit'])
+            self.token_usage_label.setText(text)
+            self.token_usage_label.setVisible(True)
+        self.trans_worker.token_usage.connect(show_token_usage)
 
         self.trans_worker.logging.connect(
             lambda text, error: self.errors_text.appendPlainText(text)
             if error else self.logging_text.appendPlainText(text))
 
-        def working_finished():
-            if self.translate_all and not self.trans_worker.cancel_request():
-                failures = len(self.table.get_selected_paragraphs(True, True))
-                if failures > 0:
-                    message = _(
-                        'Failed to translate {} paragraph(s), '
-                        'Would you like to retry?')
-                    if self.alert.ask(message.format(failures)) == 'yes':
-                        self.translate_all_paragraphs()
-                        return
-                else:
-                    self.alert.pop(_('Translation completed.'))
-            self.trans_worker.set_canceled(False)
-            self.translate_all = False
-        self.trans_worker.finished.connect(working_finished)
+        self.trans_worker.finished.connect(self._handle_translation_finished)
 
         # self.trans_worker.error.connect(
         #     lambda title, reason, detail: self.error.show_error(
@@ -459,7 +485,27 @@ class AdvancedTranslation(QDialog):
             self.stack.setCurrentWidget(self.panel)
             self.table.setFocus(Qt.OtherFocusReason)
         self.preparation_worker.finished.connect(prepare_table_layout)
+
+        self.editor_thread.start()
+        self.trans_thread.start()
+        self.preparation_thread.start()
         self.preparation_worker.start.emit()
+
+    def _handle_translation_finished(self):
+        if self.translate_all and not self.trans_worker.cancel_request() \
+                and not self.trans_worker.token_limit_reached:
+            failures = len(self.table.get_selected_paragraphs(True, True))
+            if failures > 0:
+                message = _(
+                    'Failed to translate {} paragraph(s), '
+                    'Would you like to retry?')
+                if self.alert.ask(message.format(failures)) == 'yes':
+                    self.translate_all_paragraphs()
+                    return
+            else:
+                self.alert.pop(_('Translation completed.'))
+        self.trans_worker.set_canceled(False)
+        self.translate_all = False
 
     def layout_progress(self):
         widget = QWidget()

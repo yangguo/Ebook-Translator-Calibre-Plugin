@@ -339,7 +339,7 @@ class GeminiTranslate(GenAI):
         'answer do not add any prefix or suffix to the translated content. '
         'Websites\' URLs/addresses should be preserved as is in the '
         'translation\'s output. Do not omit any part of the content, even if '
-        'it seems unimportant. ')
+        'it seems unimportant. ' + GenAI.literal_person_name_rule)
     temperature: float = 0.9
     top_p: float = 1.0
     top_k = 1
@@ -432,7 +432,9 @@ class GeminiTranslate(GenAI):
     def get_result(self, response):
         if self.stream:
             return self._parse_stream(response)
-        parts = json.loads(response)['candidates'][0]['content']['parts']
+        data = json.loads(response)
+        self._capture_token_usage(data)
+        parts = data['candidates'][0]['content']['parts']
         return ''.join([part['text'] for part in parts])
 
     def _parse_stream(self, response):
@@ -447,10 +449,25 @@ class GeminiTranslate(GenAI):
                     .format(str(e)))
             if line.startswith('data:'):
                 item = json.loads(line.split('data: ')[1])
-                candidate = item['candidates'][0]
+                self._capture_token_usage(item)
+                candidates = item.get('candidates') or []
+                if not candidates:
+                    if item.get('usageMetadata'):
+                        break
+                    continue
+                candidate = candidates[0]
                 content = candidate['content']
                 if 'parts' in content.keys():
                     for part in content['parts']:
                         yield part['text']
                 if candidate.get('finishReason') == 'STOP':
                     break
+
+    def _capture_token_usage(self, data):
+        usage = self._get_token_usage(data, 'usageMetadata')
+        if not usage:
+            return
+        self.set_token_usage(
+            input_tokens=usage.get('promptTokenCount'),
+            output_tokens=usage.get('candidatesTokenCount'),
+            total_tokens=usage.get('totalTokenCount'))
