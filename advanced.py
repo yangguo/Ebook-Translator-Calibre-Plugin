@@ -86,6 +86,22 @@ class PreparationWorker(QObject):
     @pyqtSlot()
     def prepare_ebook_data(self):
         self.on_working = True
+        failed = False
+        cache_id = None
+        try:
+            cache_id = self._perform_work()
+        except Exception:
+            self.progress_detail.emit('\n' + traceback_error())
+            self.progress.emit(100)
+            failed = True
+        finally:
+            self.on_working = False
+        if failed:
+            self.close.emit(1)
+        elif cache_id is not None:
+            self.finished.emit(cache_id)
+
+    def _perform_work(self):
         input_path = self.ebook.get_input_path()
         element_handler = get_element_handler(
             self.engine_class.placeholder, self.engine_class.separator,
@@ -155,8 +171,7 @@ class PreparationWorker(QObject):
                 'Loading data from cache and preparing user interface...')
             time.sleep(0.1)
 
-        self.finished.emit(cache_id)
-        self.on_working = False
+        return cache_id
 
 
 class TranslationWorker(QObject):
@@ -206,6 +221,18 @@ class TranslationWorker(QObject):
         """:fresh: retranslate all paragraphs."""
         self.on_working = True
         self.token_limit_reached = False
+        try:
+            self._perform_work(paragraphs, fresh)
+        except Exception:
+            self.logging.emit(traceback_error(), True)
+        finally:
+            self.on_working = False
+            self.finished.emit()
+        if self.need_close:
+            time.sleep(0.5)
+            self.close.emit(0)
+
+    def _perform_work(self, paragraphs, fresh):
         self.start.emit()
         translator = get_translator(self.engine_class)
         translator.set_source_lang(self.source_lang)
@@ -219,11 +246,6 @@ class TranslationWorker(QObject):
         translation.set_token_usage_callback(self.token_usage.emit)
         translation.set_cancel_request(self.cancel_request)
         self.token_limit_reached = not translation.handle(paragraphs)
-        self.on_working = False
-        self.finished.emit()
-        if self.need_close:
-            time.sleep(0.5)
-            self.close.emit(0)
 
 
 class CreateTranslationProject(QDialog):
@@ -366,12 +388,12 @@ class AdvancedTranslation(QDialog):
     progress_bar = pyqtSignal()
     batch_translation = pyqtSignal()
 
-    preparation_thread = QThread()
-    trans_thread = QThread()
-    editor_thread = QThread()
-
     def __init__(self, plugin, parent, worker, ebook):
         QDialog.__init__(self, parent)
+
+        self.editor_thread = QThread(self)
+        self.trans_thread = QThread(self)
+        self.preparation_thread = QThread(self)
 
         self.ui_settings = plugin.ui_settings
         self.api = parent.current_db.new_api

@@ -123,10 +123,10 @@ def layout_scroll_area(name):
 class TranslationSetting(QDialog):
     save_config = pyqtSignal(int)
     fetch_models = pyqtSignal()
-    model_thread = QThread()
 
     def __init__(self, plugin, parent, icon):
         QDialog.__init__(self, parent)
+        self.model_thread = QThread(self)
         self.plugin = plugin
         self.icon = icon
         self.alert = AlertMessage(self)

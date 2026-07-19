@@ -91,11 +91,10 @@ class EngineWorker(QObject):
 
 
 class EngineTester(QDialog):
-    usage_thread = QThread()
-    translation_thread = QThread()
-
     def __init__(self, parent, translator):
         QDialog.__init__(self, parent)
+        self.usage_thread = QThread(self)
+        self.translation_thread = QThread(self)
         self.parent = parent
         self.translator = translator
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -179,11 +178,11 @@ class EngineTester(QDialog):
         translate.clicked.connect(test_translate)
 
     def done(self, result):
-        QDialog.done(self, result)
         self.usage_thread.quit()
         self.usage_thread.wait()
         self.translation_thread.quit()
         self.translation_thread.wait()
+        QDialog.done(self, result)
 
 
 class ManageCustomEngine(QDialog):
