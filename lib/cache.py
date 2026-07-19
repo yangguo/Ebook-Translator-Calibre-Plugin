@@ -3,6 +3,7 @@ import re
 import json
 import shutil
 import sqlite3
+import stat
 import os.path
 import tempfile
 from datetime import datetime
@@ -24,6 +25,9 @@ CACHE_COLUMNS = (
     'translation', 'engine_name', 'target_lang')
 INFO_COLUMNS = ('key', 'value')
 CACHE_MIGRATION_VERSION = 1
+CACHE_DATABASE_VALID = 'valid'
+CACHE_DATABASE_INVALID = 'invalid'
+CACHE_DATABASE_ERROR = 'error'
 
 
 class Paragraph:
@@ -85,7 +89,12 @@ def default_cache_path():
 
 
 def _is_legacy_cache_path(path):
-    return os.path.basename(os.path.normpath(path)) == LEGACY_CACHE_DIRNAME
+    if os.path.islink(path):
+        return False
+    normalized = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+    legacy = os.path.normcase(os.path.normpath(os.path.abspath(
+        os.path.join(tempfile.gettempdir(), LEGACY_CACHE_DIRNAME))))
+    return normalized == legacy
 
 
 def discover_legacy_cache_roots(configured_path=None):
@@ -98,8 +107,13 @@ def discover_legacy_cache_roots(configured_path=None):
     seen = set()
     for candidate in candidates:
         normalized = os.path.normpath(os.path.abspath(candidate))
-        identity = os.path.normcase(os.path.realpath(normalized))
-        if identity in seen or not os.path.isdir(normalized):
+        identity = os.path.normcase(normalized)
+        try:
+            metadata = os.lstat(normalized)
+        except OSError:
+            continue
+        if (identity in seen or not stat.S_ISDIR(metadata.st_mode)
+                or stat.S_ISLNK(metadata.st_mode)):
             continue
         seen.add(identity)
         roots.append(normalized)
@@ -111,54 +125,173 @@ def _read_only_cache_database(path):
     return sqlite3.connect(uri, uri=True)
 
 
-def _valid_cache_database(path):
+def _single_column_unique_columns(connection, table):
+    table_info = connection.execute(
+        'PRAGMA table_info(%s)' % table).fetchall()
+    primary_key = sorted(
+        ((row[5], row[1]) for row in table_info if row[5]),
+        key=lambda item: item[0])
+    unique_columns = set()
+    if len(primary_key) == 1:
+        unique_columns.add(primary_key[0][1])
+
+    for index in connection.execute(
+            'PRAGMA index_list(%s)' % table).fetchall():
+        is_unique = bool(index[2])
+        is_partial = bool(index[4]) if len(index) > 4 else False
+        if not is_unique or is_partial:
+            continue
+        index_name = str(index[1]).replace('"', '""')
+        columns = [
+            row[2] for row in connection.execute(
+                'PRAGMA index_info("%s")' % index_name).fetchall()
+            if row[2] is not None]
+        if len(columns) == 1:
+            unique_columns.add(columns[0])
+    return unique_columns
+
+
+def _cache_database_status(path):
+    try:
+        metadata = os.lstat(path)
+    except OSError:
+        return CACHE_DATABASE_ERROR
+    if not stat.S_ISREG(metadata.st_mode):
+        return CACHE_DATABASE_INVALID
+
     connection = None
     try:
         connection = _read_only_cache_database(path)
+    except (OSError, sqlite3.OperationalError):
+        return CACHE_DATABASE_ERROR
+
+    try:
         if connection.execute('PRAGMA quick_check').fetchone() != ('ok',):
-            return False
+            return CACHE_DATABASE_INVALID
         tables = {
             row[0] for row in connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
         if not {'cache', 'info'}.issubset(tables):
-            return False
+            return CACHE_DATABASE_INVALID
         cache_columns = tuple(
             row[1] for row in connection.execute('PRAGMA table_info(cache)'))
         info_columns = tuple(
             row[1] for row in connection.execute('PRAGMA table_info(info)'))
-        return (
-            cache_columns == CACHE_COLUMNS
-            and info_columns == INFO_COLUMNS)
-    except (OSError, sqlite3.DatabaseError):
-        return False
+        if cache_columns != CACHE_COLUMNS or info_columns != INFO_COLUMNS:
+            return CACHE_DATABASE_INVALID
+        cache_unique = _single_column_unique_columns(connection, 'cache')
+        info_unique = _single_column_unique_columns(connection, 'info')
+        if not {'id', 'md5'}.issubset(cache_unique):
+            return CACHE_DATABASE_INVALID
+        if 'key' not in info_unique:
+            return CACHE_DATABASE_INVALID
+        return CACHE_DATABASE_VALID
+    except sqlite3.DatabaseError:
+        return CACHE_DATABASE_INVALID
     finally:
         if connection is not None:
             connection.close()
+
+
+def _valid_cache_database(path):
+    return _cache_database_status(path) == CACHE_DATABASE_VALID
+
+
+def _same_regular_file(path, identity):
+    try:
+        metadata = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(metadata.st_mode)
+        and (metadata.st_dev, metadata.st_ino) == identity)
+
+
+def _remove_created_staging(path, identity):
+    if not _same_regular_file(path, identity):
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _copy_cache_database_atomically(source, destination):
+    destination_dir = os.path.dirname(destination)
+    staging = destination + '.migrating'
+    source_descriptor = None
+    staging_descriptor = None
+    staging_identity = None
+    try:
+        if destination_dir:
+            os.makedirs(destination_dir, exist_ok=True)
+            directory_metadata = os.lstat(destination_dir)
+            if (not stat.S_ISDIR(directory_metadata.st_mode)
+                    or stat.S_ISLNK(directory_metadata.st_mode)):
+                return False
+
+        source_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+        source_descriptor = os.open(source, source_flags)
+        if not stat.S_ISREG(os.fstat(source_descriptor).st_mode):
+            return False
+
+        staging_flags = (
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            | getattr(os, 'O_NOFOLLOW', 0))
+        staging_descriptor = os.open(staging, staging_flags, 0o600)
+        staging_metadata = os.fstat(staging_descriptor)
+        staging_identity = (
+            staging_metadata.st_dev, staging_metadata.st_ino)
+
+        source_stream = os.fdopen(source_descriptor, 'rb')
+        source_descriptor = None
+        staging_stream = os.fdopen(staging_descriptor, 'wb')
+        staging_descriptor = None
+        with source_stream, staging_stream:
+            shutil.copyfileobj(source_stream, staging_stream)
+            staging_stream.flush()
+            os.fsync(staging_stream.fileno())
+
+        if not _same_regular_file(staging, staging_identity):
+            return False
+        if not _valid_cache_database(staging):
+            return False
+        if not _same_regular_file(staging, staging_identity):
+            return False
+        try:
+            os.lstat(destination)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        else:
+            return False
+        os.replace(staging, destination)
+        staging_identity = None
+        return True
+    except (OSError, sqlite3.DatabaseError):
+        return False
+    finally:
+        if source_descriptor is not None:
+            os.close(source_descriptor)
+        if staging_descriptor is not None:
+            os.close(staging_descriptor)
+        if staging_identity is not None:
+            _remove_created_staging(staging, staging_identity)
 
 
 def _merge_cache_database(source, destination):
     if not _valid_cache_database(source):
         return False
 
-    destination_dir = os.path.dirname(destination)
-    staging = destination + '.migrating'
     try:
-        if destination_dir:
-            os.makedirs(destination_dir, exist_ok=True)
-        if not os.path.exists(destination):
-            shutil.copy2(source, staging)
-            if not _valid_cache_database(staging):
-                return False
-            os.replace(staging, destination)
-            return True
-    except (OSError, sqlite3.DatabaseError):
+        destination_metadata = os.lstat(destination)
+    except FileNotFoundError:
+        return _copy_cache_database_atomically(source, destination)
+    except OSError:
         return False
-    finally:
-        if os.path.exists(staging):
-            try:
-                os.remove(staging)
-            except OSError:
-                pass
+    if not stat.S_ISREG(destination_metadata.st_mode):
+        return False
 
     if not _valid_cache_database(destination):
         return False
@@ -174,18 +307,26 @@ def _merge_cache_database(source, destination):
         source_rows = source_connection.execute(
             'SELECT %s FROM cache' % columns).fetchall()
         for row in source_rows:
-            destination_connection.execute(
-                'INSERT INTO cache(%s) VALUES (%s) '
-                'ON CONFLICT DO NOTHING' % (columns, placeholders), row)
+            matches = destination_connection.execute(
+                'SELECT id, md5 FROM cache WHERE id=? OR md5=?',
+                (row[0], row[1])).fetchall()
+            if len(matches) > 1:
+                continue
+            if not matches:
+                destination_connection.execute(
+                    'INSERT INTO cache(%s) VALUES (%s) '
+                    'ON CONFLICT DO NOTHING' % (columns, placeholders), row)
+                continue
             translation = row[7]
             if translation is None or not str(translation).strip():
                 continue
+            match = matches[0]
             destination_connection.execute(
                 'UPDATE cache '
                 'SET translation=?, engine_name=?, target_lang=? '
-                'WHERE (id=? OR md5=?) '
+                'WHERE id IS ? AND md5 IS ? '
                 "AND (translation IS NULL OR TRIM(translation)='')",
-                (translation, row[8], row[9], row[0], row[1]))
+                (translation, row[8], row[9], match[0], match[1]))
 
         for row in source_connection.execute(
                 'SELECT key, value FROM info').fetchall():
@@ -216,6 +357,7 @@ def migrate_legacy_caches(destination_root, legacy_roots=None):
     destination_identity = os.path.normcase(
         os.path.realpath(os.path.abspath(destination_root)))
     seen = set()
+    completed = True
     for root in roots:
         root_identity = os.path.normcase(
             os.path.realpath(os.path.abspath(root)))
@@ -223,9 +365,17 @@ def migrate_legacy_caches(destination_root, legacy_roots=None):
             continue
         seen.add(root_identity)
         for source in sorted(glob(os.path.join(root, 'cache', '*.db'))):
+            source_status = _cache_database_status(source)
+            if source_status == CACHE_DATABASE_INVALID:
+                continue
+            if source_status != CACHE_DATABASE_VALID:
+                completed = False
+                continue
             destination = os.path.join(
                 destination_cache, os.path.basename(source))
-            _merge_cache_database(source, destination)
+            if not _merge_cache_database(source, destination):
+                completed = False
+    return completed
 
 
 def custom_cache_path():
@@ -241,10 +391,12 @@ def custom_cache_path():
     stable_path = default_cache_path()
     if migration_version < CACHE_MIGRATION_VERSION:
         legacy_roots = discover_legacy_cache_roots(path)
-        migrate_legacy_caches(stable_path, legacy_roots)
-        config.save(
-            cache_path=stable_path,
-            cache_migration_version=CACHE_MIGRATION_VERSION)
+        migration_completed = migrate_legacy_caches(
+            stable_path, legacy_roots)
+        if migration_completed:
+            config.save(
+                cache_path=stable_path,
+                cache_migration_version=CACHE_MIGRATION_VERSION)
     elif path != stable_path:
         config.save(cache_path=stable_path)
     return stable_path

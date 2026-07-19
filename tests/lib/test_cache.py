@@ -59,6 +59,46 @@ def read_cache_database(path):
         connection.close()
 
 
+def read_file_bytes(path):
+    with open(path, 'rb') as stream:
+        return stream.read()
+
+
+def create_cache_database_with_constraints(
+        path, id_declaration='id UNIQUE', md5_declaration='md5 UNIQUE',
+        info_key_declaration='key UNIQUE', cache_constraint=None,
+        info_constraint=None, indexes=()):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    cache_parts = [
+        id_declaration,
+        md5_declaration,
+        'raw',
+        'original',
+        'ignored',
+        'attributes DEFAULT NULL',
+        'page DEFAULT NULL',
+        'translation DEFAULT NULL',
+        'engine_name DEFAULT NULL',
+        'target_lang DEFAULT NULL',
+    ]
+    if cache_constraint:
+        cache_parts.append(cache_constraint)
+    info_parts = [info_key_declaration, 'value']
+    if info_constraint:
+        info_parts.append(info_constraint)
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(
+            'CREATE TABLE cache(%s)' % ', '.join(cache_parts))
+        connection.execute(
+            'CREATE TABLE info(%s)' % ', '.join(info_parts))
+        for statement in indexes:
+            connection.execute(statement)
+        connection.commit()
+    finally:
+        connection.close()
+
+
 class TestParagraph(unittest.TestCase):
     def setUp(self):
         self.paragraph = Paragraph(
@@ -228,10 +268,80 @@ class TestCacheStorage(unittest.TestCase):
 
             self.assertEqual([legacy_root], roots)
 
+    def test_arbitrary_same_basename_path_remains_custom(self):
+        with TemporaryDirectory() as temp_dir:
+            temp_root = os.path.join(temp_dir, 'actual-temp')
+            configured_path = os.path.join(
+                temp_dir, 'custom', LEGACY_CACHE_DIRNAME)
+            os.makedirs(temp_root)
+            os.makedirs(configured_path)
+            marker = os.path.join(configured_path, 'keep-me')
+            with open(marker, 'w', encoding='utf-8') as stream:
+                stream.write('custom cache')
+            config = Mock()
+            config.get.side_effect = {
+                'cache_path': configured_path,
+                'cache_migration_version': 0,
+            }.get
+
+            with patch.object(
+                    cache_module.tempfile, 'gettempdir',
+                    return_value=temp_root), \
+                    patch.object(
+                        cache_module, 'get_config', return_value=config), \
+                    patch.object(cache_module, 'default_cache_path') \
+                    as default_path, \
+                    patch.object(cache_module, 'migrate_legacy_caches') \
+                    as migrate:
+                selected = cache_module.custom_cache_path()
+
+            self.assertEqual(configured_path, selected)
+            self.assertTrue(os.path.exists(marker))
+            default_path.assert_not_called()
+            migrate.assert_not_called()
+
+    def test_symlink_at_legacy_path_remains_custom_and_is_not_discovered(self):
+        with TemporaryDirectory() as temp_dir:
+            temp_root = os.path.join(temp_dir, 'actual-temp')
+            target = os.path.join(temp_dir, 'custom-target')
+            configured_path = os.path.join(temp_root, LEGACY_CACHE_DIRNAME)
+            os.makedirs(temp_root)
+            os.makedirs(target)
+            marker = os.path.join(target, 'keep-me')
+            with open(marker, 'w', encoding='utf-8') as stream:
+                stream.write('custom cache')
+            os.symlink(target, configured_path)
+            config = Mock()
+            config.get.side_effect = {
+                'cache_path': configured_path,
+                'cache_migration_version': 0,
+            }.get
+
+            with patch.object(
+                    cache_module.tempfile, 'gettempdir',
+                    return_value=temp_root), \
+                    patch.object(
+                        cache_module, 'get_config', return_value=config), \
+                    patch.object(cache_module, 'default_cache_path') \
+                    as default_path, \
+                    patch.object(cache_module, 'migrate_legacy_caches') \
+                    as migrate:
+                roots = cache_module.discover_legacy_cache_roots(
+                    configured_path)
+                selected = cache_module.custom_cache_path()
+
+            self.assertEqual([], roots)
+            self.assertEqual(configured_path, selected)
+            self.assertTrue(os.path.islink(configured_path))
+            self.assertTrue(os.path.exists(marker))
+            default_path.assert_not_called()
+            migrate.assert_not_called()
+
     def test_legacy_migration_runs_once_and_records_its_version(self):
         self.assertTrue(hasattr(cache_module, 'migrate_legacy_caches'))
         with TemporaryDirectory() as temp_dir:
-            legacy_root = os.path.join(temp_dir, LEGACY_CACHE_DIRNAME)
+            temp_root = os.path.join(temp_dir, 'actual-temp')
+            legacy_root = os.path.join(temp_root, LEGACY_CACHE_DIRNAME)
             stable_root = os.path.join(temp_dir, 'stable')
             os.makedirs(legacy_root)
             os.makedirs(stable_root)
@@ -244,7 +354,10 @@ class TestCacheStorage(unittest.TestCase):
             config.save.side_effect = lambda **kwargs: values.update(kwargs)
 
             with patch.object(
-                    cache_module, 'get_config', return_value=config), \
+                    cache_module.tempfile, 'gettempdir',
+                    return_value=temp_root), \
+                    patch.object(
+                        cache_module, 'get_config', return_value=config), \
                     patch.object(
                         cache_module, 'default_cache_path',
                         return_value=stable_root), \
@@ -252,7 +365,8 @@ class TestCacheStorage(unittest.TestCase):
                         cache_module, 'discover_legacy_cache_roots',
                         return_value=[legacy_root]) as discover, \
                     patch.object(
-                        cache_module, 'migrate_legacy_caches') as migrate:
+                        cache_module, 'migrate_legacy_caches',
+                        return_value=True) as migrate:
                 first = cache_module.custom_cache_path()
                 second = cache_module.custom_cache_path()
 
@@ -262,6 +376,53 @@ class TestCacheStorage(unittest.TestCase):
             migrate.assert_called_once_with(stable_root, [legacy_root])
             config.save.assert_called_once_with(
                 cache_path=stable_root, cache_migration_version=1)
+
+    def test_operational_failure_retries_before_recording_version(self):
+        with TemporaryDirectory() as temp_dir:
+            temp_root = os.path.join(temp_dir, 'actual-temp')
+            legacy_root = os.path.join(temp_root, LEGACY_CACHE_DIRNAME)
+            stable_root = os.path.join(temp_dir, 'stable')
+            source = os.path.join(legacy_root, 'cache', 'book.db')
+            destination = os.path.join(stable_root, 'cache', 'book.db')
+            staging = destination + '.migrating'
+            create_cache_database(
+                source, [cache_row(1, 'legacy-md5', 'Legacy translation')])
+            source_before = read_file_bytes(source)
+            os.makedirs(staging)
+            values = {
+                'cache_path': legacy_root,
+                'cache_migration_version': 0,
+            }
+            config = Mock()
+            config.get.side_effect = values.get
+            config.save.side_effect = lambda **kwargs: values.update(kwargs)
+
+            with patch.object(
+                    cache_module.tempfile, 'gettempdir',
+                    return_value=temp_root), \
+                    patch.object(
+                        cache_module, 'get_config', return_value=config), \
+                    patch.object(
+                        cache_module, 'default_cache_path',
+                        return_value=stable_root):
+                first = cache_module.custom_cache_path()
+                self.assertEqual(0, values['cache_migration_version'])
+                self.assertEqual(legacy_root, values['cache_path'])
+                self.assertFalse(os.path.exists(destination))
+                os.rename(staging, staging + '.kept')
+                second = cache_module.custom_cache_path()
+                third = cache_module.custom_cache_path()
+
+            self.assertEqual(stable_root, first)
+            self.assertEqual(stable_root, second)
+            self.assertEqual(stable_root, third)
+            self.assertEqual(1, values['cache_migration_version'])
+            self.assertEqual(stable_root, values['cache_path'])
+            config.save.assert_called_once_with(
+                cache_path=stable_root, cache_migration_version=1)
+            self.assertEqual(source_before, read_file_bytes(source))
+            self.assertTrue(os.path.isdir(staging + '.kept'))
+            self.assertTrue(os.path.exists(destination))
 
 
 class TestCacheDatabaseMigration(unittest.TestCase):
@@ -302,6 +463,87 @@ class TestCacheDatabaseMigration(unittest.TestCase):
             read_cache_database(source), read_cache_database(destination))
         mocked.assert_called_once_with(destination + '.migrating', destination)
         self.assertFalse(os.path.exists(destination + '.migrating'))
+
+    def test_staging_symlink_is_rejected_without_touching_its_target(self):
+        source = self.source_path()
+        destination = self.destination_path()
+        staging = destination + '.migrating'
+        sentinel = os.path.join(self.temp_dir.name, 'sentinel')
+        create_cache_database(
+            source, [cache_row(1, 'legacy-md5', 'Legacy translation')])
+        os.makedirs(self.destination_cache)
+        with open(sentinel, 'wb') as stream:
+            stream.write(b'sentinel bytes')
+        source_before = read_file_bytes(source)
+        sentinel_before = read_file_bytes(sentinel)
+        os.symlink(sentinel, staging)
+
+        migrated = cache_module._merge_cache_database(source, destination)
+
+        self.assertIs(False, migrated)
+        self.assertEqual(source_before, read_file_bytes(source))
+        self.assertEqual(sentinel_before, read_file_bytes(sentinel))
+        self.assertTrue(os.path.islink(staging))
+        self.assertFalse(os.path.lexists(destination))
+
+    def test_destination_symlink_is_rejected_without_touching_its_target(self):
+        source = self.source_path()
+        destination = self.destination_path()
+        external = os.path.join(self.temp_dir.name, 'external.db')
+        create_cache_database(
+            source,
+            [cache_row(1, 'shared-md5', 'Legacy translation',
+                       'Legacy engine', 'Chinese')])
+        create_cache_database(
+            external,
+            [cache_row(1, 'shared-md5', None, 'External engine', 'Japanese')])
+        os.makedirs(self.destination_cache)
+        source_before = read_file_bytes(source)
+        external_before = read_file_bytes(external)
+        os.symlink(external, destination)
+
+        migrated = cache_module._merge_cache_database(source, destination)
+
+        self.assertIs(False, migrated)
+        self.assertEqual(source_before, read_file_bytes(source))
+        self.assertEqual(external_before, read_file_bytes(external))
+        self.assertTrue(os.path.islink(destination))
+
+    def test_stale_regular_staging_file_is_preserved_and_blocks_copy(self):
+        source = self.source_path()
+        destination = self.destination_path()
+        staging = destination + '.migrating'
+        create_cache_database(
+            source, [cache_row(1, 'legacy-md5', 'Legacy translation')])
+        os.makedirs(self.destination_cache)
+        with open(staging, 'wb') as stream:
+            stream.write(b'stale staging bytes')
+        source_before = read_file_bytes(source)
+        staging_before = read_file_bytes(staging)
+
+        migrated = cache_module._merge_cache_database(source, destination)
+
+        self.assertIs(False, migrated)
+        self.assertEqual(source_before, read_file_bytes(source))
+        self.assertEqual(staging_before, read_file_bytes(staging))
+        self.assertFalse(os.path.lexists(destination))
+
+    def test_stale_staging_directory_is_preserved_without_recursive_changes(
+            self):
+        source = self.source_path()
+        destination = self.destination_path()
+        staging = destination + '.migrating'
+        create_cache_database(
+            source, [cache_row(1, 'legacy-md5', 'Legacy translation')])
+        os.makedirs(staging)
+        source_before = read_file_bytes(source)
+
+        migrated = cache_module._merge_cache_database(source, destination)
+
+        self.assertIs(False, migrated)
+        self.assertEqual(source_before, read_file_bytes(source))
+        self.assertEqual([], os.listdir(staging))
+        self.assertFalse(os.path.lexists(destination))
 
     def test_existing_non_empty_translation_is_never_overwritten(self):
         self.assertTrue(hasattr(cache_module, '_merge_cache_database'))
@@ -344,6 +586,24 @@ class TestCacheDatabaseMigration(unittest.TestCase):
         self.assertEqual('Legacy translation', rows[0][7])
         self.assertEqual('Legacy engine', rows[0][8])
         self.assertEqual('Chinese', rows[0][9])
+
+    def test_split_id_and_md5_conflict_does_not_update_either_row(self):
+        source = self.source_path()
+        destination = self.destination_path()
+        create_cache_database(
+            source,
+            [cache_row(1, 'md5-b', 'Legacy translation',
+                       'Legacy engine', 'Chinese')])
+        create_cache_database(destination, [
+            cache_row(1, 'md5-a', None, 'Engine A', 'Japanese'),
+            cache_row(2, 'md5-b', '   ', 'Engine B', 'Korean'),
+        ])
+        before = read_cache_database(destination)
+
+        self.assertTrue(
+            cache_module._merge_cache_database(source, destination))
+
+        self.assertEqual(before, read_cache_database(destination))
 
     def test_existing_destination_adds_missing_rows_and_info(self):
         self.assertTrue(hasattr(cache_module, '_merge_cache_database'))
@@ -388,9 +648,10 @@ class TestCacheDatabaseMigration(unittest.TestCase):
         self.assertFalse(cache_module._valid_cache_database(corrupt))
         self.assertFalse(cache_module._valid_cache_database(wrong_schema))
 
-        cache_module.migrate_legacy_caches(
+        completed = cache_module.migrate_legacy_caches(
             self.destination_root, [self.source_root])
 
+        self.assertIs(True, completed)
         self.assertTrue(os.path.exists(self.destination_path('valid.db')))
         self.assertFalse(os.path.exists(self.destination_path('corrupt.db')))
         self.assertFalse(
@@ -427,6 +688,44 @@ class TestCacheDatabaseMigration(unittest.TestCase):
 
         self.assertFalse(cache_module._valid_cache_database(source))
 
+    def test_required_unique_constraints_are_validated(self):
+        valid_primary = self.source_path('valid-primary.db')
+        valid_indexes = self.source_path('valid-indexes.db')
+        no_unique = self.source_path('no-unique.db')
+        composite_only = self.source_path('composite-only.db')
+        create_cache_database_with_constraints(
+            valid_primary,
+            id_declaration='id PRIMARY KEY',
+            md5_declaration='md5 UNIQUE',
+            info_key_declaration='key PRIMARY KEY')
+        create_cache_database_with_constraints(
+            valid_indexes,
+            id_declaration='id',
+            md5_declaration='md5',
+            info_key_declaration='key',
+            indexes=(
+                'CREATE UNIQUE INDEX cache_id_unique ON cache(id)',
+                'CREATE UNIQUE INDEX cache_md5_unique ON cache(md5)',
+                'CREATE UNIQUE INDEX info_key_unique ON info(key)',
+            ))
+        create_cache_database_with_constraints(
+            no_unique,
+            id_declaration='id',
+            md5_declaration='md5',
+            info_key_declaration='key')
+        create_cache_database_with_constraints(
+            composite_only,
+            id_declaration='id',
+            md5_declaration='md5',
+            info_key_declaration='key',
+            cache_constraint='UNIQUE(id, md5)',
+            info_constraint='UNIQUE(key, value)')
+
+        self.assertTrue(cache_module._valid_cache_database(valid_primary))
+        self.assertTrue(cache_module._valid_cache_database(valid_indexes))
+        self.assertFalse(cache_module._valid_cache_database(no_unique))
+        self.assertFalse(cache_module._valid_cache_database(composite_only))
+
     def test_failed_merge_rolls_back_destination_changes(self):
         self.assertTrue(hasattr(cache_module, '_merge_cache_database'))
         source = self.source_path()
@@ -448,9 +747,10 @@ class TestCacheDatabaseMigration(unittest.TestCase):
         finally:
             connection.close()
 
-        self.assertFalse(
-            cache_module._merge_cache_database(source, destination))
+        completed = cache_module.migrate_legacy_caches(
+            self.destination_root, [self.source_root])
 
+        self.assertIs(False, completed)
         rows, _ = read_cache_database(destination)
         self.assertEqual([1], [row[0] for row in rows])
         self.assertIsNone(rows[0][7])
@@ -465,9 +765,10 @@ class TestCacheDatabaseMigration(unittest.TestCase):
             create_cache_database(
                 source, [cache_row(index, 'md5-%s' % index)])
 
-        cache_module.migrate_legacy_caches(
+        completed = cache_module.migrate_legacy_caches(
             self.destination_root, [self.source_root])
 
+        self.assertIs(True, completed)
         self.assertTrue(all(os.path.exists(source) for source in sources))
 
     def test_repeated_migration_produces_the_same_destination_state(self):
@@ -479,11 +780,13 @@ class TestCacheDatabaseMigration(unittest.TestCase):
             [cache_row(1, 'legacy-md5', 'Legacy translation')],
             [('title', 'Legacy book')])
 
-        cache_module.migrate_legacy_caches(
+        first_completed = cache_module.migrate_legacy_caches(
             self.destination_root, [self.source_root])
         first_state = read_cache_database(destination)
-        cache_module.migrate_legacy_caches(
+        second_completed = cache_module.migrate_legacy_caches(
             self.destination_root, [self.source_root])
         second_state = read_cache_database(destination)
 
+        self.assertIs(True, first_completed)
+        self.assertIs(True, second_completed)
         self.assertEqual(first_state, second_state)
