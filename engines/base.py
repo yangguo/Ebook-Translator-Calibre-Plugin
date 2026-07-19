@@ -253,9 +253,34 @@ class Base:
     def _begin_token_request(self, request_data):
         self._token_state.request_data = request_data
         self._token_state.usage = None
+        self._token_state.usage_invalid = False
 
     def set_token_usage(
             self, input_tokens=None, output_tokens=None, total_tokens=None):
+        if getattr(self._token_state, 'usage_invalid', False):
+            return
+
+        def normalize(value):
+            if value is None:
+                return None
+            if isinstance(value, bool):
+                raise ValueError('Boolean token counts are invalid.')
+            normalized = int(value)
+            if normalized < 0:
+                raise ValueError('Negative token counts are invalid.')
+            if isinstance(value, float) and value != normalized:
+                raise ValueError('Fractional token counts are invalid.')
+            return normalized
+
+        try:
+            input_tokens = normalize(input_tokens)
+            output_tokens = normalize(output_tokens)
+            total_tokens = normalize(total_tokens)
+        except (TypeError, ValueError, OverflowError):
+            self._token_state.usage = None
+            self._token_state.usage_invalid = True
+            return
+
         current = getattr(self._token_state, 'usage', None)
         if current is None:
             current = TokenUsage()
@@ -264,7 +289,7 @@ class Base:
         output_tokens = current.output_tokens \
             if output_tokens is None else output_tokens
         if total_tokens is None:
-            total_tokens = int(input_tokens or 0) + int(output_tokens or 0)
+            total_tokens = input_tokens + output_tokens
         self._token_state.usage = TokenUsage(
             input_tokens, output_tokens, total_tokens, False)
 
@@ -273,6 +298,7 @@ class Base:
         request_data = getattr(self._token_state, 'request_data', '')
         self._token_state.usage = None
         self._token_state.request_data = ''
+        self._token_state.usage_invalid = False
         if usage is not None and usage.total_tokens > 0:
             return usage
         input_tokens = token_estimate(request_data)

@@ -227,6 +227,8 @@ class Translation:
         except TranslationCanceled:
             raise
         except Exception as primary_error:
+            if self.token_usage['reached']:
+                raise TranslationCanceled(_('Translation canceled.'))
             try:
                 translation = self._translate_with(
                     self.fallback_translator, text, check_refusal=False)

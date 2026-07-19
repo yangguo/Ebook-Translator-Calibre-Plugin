@@ -208,6 +208,57 @@ class TestTranslation(unittest.TestCase):
         self.assertEqual(10, translation.token_limit)
         fallback.consume_token_usage.assert_called_once_with('fallback result')
 
+    def test_does_not_start_fallback_after_primary_reaches_soft_limit(self):
+        def failed_stream():
+            yield 'partial'
+            raise RuntimeError('stream failed')
+
+        primary_results = (
+            RuntimeError('primary failed'),
+            '',
+            'Sorry, I cannot translate this content.',
+            failed_stream(),
+        )
+        for primary_result in primary_results:
+            with self.subTest(primary_result=type(primary_result).__name__):
+                primary = Mock(free=False)
+                if isinstance(primary_result, Exception):
+                    primary.translate.side_effect = primary_result
+                else:
+                    primary.translate.return_value = primary_result
+                primary.consume_token_usage.return_value = SimpleNamespace(
+                    input_tokens=8, output_tokens=2, total_tokens=10,
+                    estimated=False)
+                fallback = Mock(free=False)
+                fallback.translate.return_value = 'fallback result'
+                translation = Translation(
+                    primary, self.glossary, fallback, ['cannot translate'],
+                    token_limit=10)
+
+                with self.assertRaises(TranslationCanceled):
+                    translation.translate_text(0, 'text')
+
+                fallback.translate.assert_not_called()
+
+    def test_starts_fallback_when_failed_primary_is_below_soft_limit(self):
+        primary = Mock(free=False)
+        primary.translate.side_effect = RuntimeError('primary failed')
+        primary.consume_token_usage.return_value = SimpleNamespace(
+            input_tokens=7, output_tokens=2, total_tokens=9,
+            estimated=False)
+        fallback = Mock(free=False)
+        fallback.translate.return_value = 'fallback result'
+        fallback.consume_token_usage.return_value = SimpleNamespace(
+            input_tokens=1, output_tokens=1, total_tokens=2,
+            estimated=False)
+        translation = Translation(
+            primary, self.glossary, fallback, token_limit=10)
+
+        result = translation.translate_text(0, 'text')
+
+        self.assertEqual('fallback result', result)
+        fallback.translate.assert_called_once_with('text')
+
     def test_translate_text_uses_fallback_when_primary_returns_empty_text(self):
         fallback = Mock()
         self.translator.translate.return_value = '  \n'

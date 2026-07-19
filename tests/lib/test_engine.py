@@ -125,6 +125,26 @@ class TestBase(unittest.TestCase):
             usage.input_tokens + usage.output_tokens, usage.total_tokens)
         self.assertTrue(usage.estimated)
 
+    def test_malformed_provider_usage_falls_back_to_estimate(self):
+        invalid_usage = (
+            {'input_tokens': 'invalid', 'output_tokens': 2},
+            {'input_tokens': -1, 'output_tokens': 2},
+            {'input_tokens': 1, 'output_tokens': 2, 'total_tokens': {}},
+        )
+        for values in invalid_usage:
+            with self.subTest(values=values):
+                self.translator._begin_token_request('request body')
+                try:
+                    self.translator.set_token_usage(**values)
+                except Exception as error:
+                    self.fail('Malformed usage raised: {}'.format(error))
+
+                usage = self.translator.consume_token_usage('translation')
+
+                self.assertTrue(usage.estimated)
+                self.assertGreater(usage.input_tokens, 0)
+                self.assertGreater(usage.output_tokens, 0)
+
     def test_placeholder(self):
         marks = [
             '{{id_1}}', '{id_1} }', '{{id_1}', '{ { id_1 }}', '{ { id _ 1 }']
@@ -586,6 +606,28 @@ class TestChatgptTranslate(unittest.TestCase):
         self.assertEqual((12, 4, 16, False), (
             usage.input_tokens, usage.output_tokens,
             usage.total_tokens, usage.estimated))
+
+    def test_malformed_nonstream_usage_does_not_reject_translation(self):
+        self.translator.stream = False
+        self.translator._begin_token_request('{"prompt":"source"}')
+        response = json.dumps({
+            'choices': [{'message': {'content': '你好'}}],
+            'usage': {
+                'prompt_tokens': 'invalid',
+                'completion_tokens': -4,
+                'total_tokens': None,
+            },
+        })
+
+        try:
+            result = self.translator.get_result(response)
+        except Exception as error:
+            self.fail('Malformed usage rejected translation: {}'.format(error))
+
+        self.assertEqual('你好', result)
+        usage = self.translator.consume_token_usage(result)
+        self.assertTrue(usage.estimated)
+        self.assertGreater(usage.total_tokens, 0)
 
     def test_captures_stream_token_usage(self):
         self.translator._begin_token_request('{}')

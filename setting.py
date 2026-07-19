@@ -40,6 +40,34 @@ class ModelFetchState:
         return not success and manual
 
 
+class EngineConfigBindings:
+    def __init__(self, current_engine):
+        self.current_engine = current_engine
+
+    def connect(self, signal, key, transform=None):
+        def update(value):
+            if transform is not None:
+                value = transform(value)
+            self.current_engine().config.update(**{key: value})
+        signal.connect(update)
+
+    @staticmethod
+    def set_value(widget, value):
+        was_blocked = widget.blockSignals(True)
+        try:
+            widget.setValue(value)
+        finally:
+            widget.blockSignals(was_blocked)
+
+    @staticmethod
+    def set_checked(widget, checked):
+        was_blocked = widget.blockSignals(True)
+        try:
+            widget.setChecked(checked)
+        finally:
+            widget.blockSignals(was_blocked)
+
+
 class ModelWorker(QObject):
     start = pyqtSignal(object)
     success = pyqtSignal(bool, str)
@@ -537,6 +565,8 @@ class TranslationSetting(QDialog):
         self.disable_wheel_event(request_interval)
         self.disable_wheel_event(request_timeout)
 
+        config_bindings = EngineConfigBindings(lambda: self.current_engine)
+
         # GenAI Setting
         genai_group = QGroupBox(_('Fine-tuning'))
         genai_group.setVisible(False)
@@ -612,6 +642,14 @@ class TranslationSetting(QDialog):
         sampling_btn_group.buttonClicked.connect(
             lambda button: self.current_engine.config
             .update(sampling=labels[button]))
+        config_bindings.connect(
+            temperature_value.valueChanged, 'temperature',
+            lambda value: round(value, 1))
+        config_bindings.connect(
+            top_p_value.valueChanged, 'top_p',
+            lambda value: round(value, 1))
+        config_bindings.connect(top_k_value.valueChanged, 'top_k')
+        config_bindings.connect(stream_enabled.toggled, 'stream')
 
         layout.addWidget(genai_group)
 
@@ -701,7 +739,6 @@ class TranslationSetting(QDialog):
             top_p.setVisible(not is_gemini)
             # Temperature range
             is_chatgpt = issubclass(self.current_engine, ChatgptTranslate)
-            temperature_value.setRange(0, 2 if is_chatgpt else 1)
             # Prompt
             self.genai_prompt.setPlaceholderText(self.current_engine.prompt)
             self.genai_prompt.setPlainText(
@@ -726,28 +763,28 @@ class TranslationSetting(QDialog):
                 sampling = config.get('sampling', self.current_engine.sampling)
                 btn_id = self.current_engine.samplings.index(sampling)
                 sampling_btn_group.button(btn_id).setChecked(True)
-            temperature_value.setValue(
-                config.get('temperature', self.current_engine.temperature))
-            temperature_value.valueChanged.connect(
-                lambda value: config.update(temperature=round(value, 1)))
-            top_p_value.setValue(
+            temperature_blocked = temperature_value.blockSignals(True)
+            try:
+                temperature_value.setRange(0, 2 if is_chatgpt else 1)
+                temperature_value.setValue(config.get(
+                    'temperature', self.current_engine.temperature))
+            finally:
+                temperature_value.blockSignals(temperature_blocked)
+            config_bindings.set_value(
+                top_p_value,
                 config.get('top_p', self.current_engine.top_p))
-            top_p_value.valueChanged.connect(
-                lambda value: config.update(top_p=round(value, 1)))
             top_k.setVisible(False)
             top_k_value.setVisible(False)
             if not issubclass(self.current_engine, ChatgptTranslate):
                 top_k.setVisible(True)
                 top_k_value.setVisible(True)
-                top_k_value.setValue(
+                config_bindings.set_value(
+                    top_k_value,
                     config.get('top_k', self.current_engine.top_k))
-                top_k_value.valueChanged.connect(
-                    lambda value: config.update(top_k=value))
             # Stream
-            stream_enabled.setChecked(
+            config_bindings.set_checked(
+                stream_enabled,
                 config.get('stream', self.current_engine.stream))
-            stream_enabled.toggled.connect(
-                lambda checked: config.update(stream=checked))
             genai_group.setVisible(True)
 
         def choose_default_engine(index):
@@ -776,40 +813,28 @@ class TranslationSetting(QDialog):
             value = config.get('concurrency_limit')
             if value is None:
                 value = self.current_engine.concurrency_limit
-            concurrency_limit.setValue(value)
+            config_bindings.set_value(concurrency_limit, value)
             value = config.get('request_interval')
             if value is None:
                 value = self.current_engine.request_interval
-            request_interval.setValue(float(value))
+            config_bindings.set_value(request_interval, float(value))
             value = config.get('request_attempt')
             if value is None:
                 value = self.current_engine.request_attempt
-            request_attempt.setValue(value)
+            config_bindings.set_value(request_attempt, value)
             value = config.get('request_timeout')
             if value is None:
                 value = self.current_engine.request_timeout
-            request_timeout.setValue(float(value))
+            config_bindings.set_value(request_timeout, float(value))
             value = config.get('max_error_count')
             if value is None:
                 value = self.current_engine.max_error_count
-            max_error_count.setValue(value)
+            config_bindings.set_value(max_error_count, value)
             value = config.get('token_limit')
             if value is None:
                 value = self.current_engine.token_limit
-            token_limit.setValue(value)
+            config_bindings.set_value(token_limit, value)
             token_limit.setDisabled(self.current_engine.free)
-            concurrency_limit.valueChanged.connect(
-                lambda value: config.update(concurrency_limit=value))
-            request_interval.valueChanged.connect(
-                lambda value: config.update(request_interval=round(value, 1)))
-            request_attempt.valueChanged.connect(
-                lambda value: config.update(request_attempt=value))
-            request_timeout.valueChanged.connect(
-                lambda value: config.update(request_timeout=round(value, 1)))
-            max_error_count.valueChanged.connect(
-                lambda value: config.update(max_error_count=value))
-            token_limit.valueChanged.connect(
-                lambda value: config.update(token_limit=value))
             # Show GenAI preferences
             genai_group.setVisible(False)
             if issubclass(self.current_engine, GenAI):
@@ -850,6 +875,18 @@ class TranslationSetting(QDialog):
             fallback_group.setEnabled(selected is not None)
 
         fallback_list.currentIndexChanged.connect(choose_fallback_engine)
+        config_bindings.connect(
+            concurrency_limit.valueChanged, 'concurrency_limit')
+        config_bindings.connect(
+            request_interval.valueChanged, 'request_interval',
+            lambda value: round(value, 1))
+        config_bindings.connect(
+            request_attempt.valueChanged, 'request_attempt')
+        config_bindings.connect(
+            request_timeout.valueChanged, 'request_timeout',
+            lambda value: round(value, 1))
+        config_bindings.connect(max_error_count.valueChanged, 'max_error_count')
+        config_bindings.connect(token_limit.valueChanged, 'token_limit')
         choose_default_engine(engine_list.findData(self.current_engine.name))
         engine_list.currentIndexChanged.connect(choose_default_engine)
 
