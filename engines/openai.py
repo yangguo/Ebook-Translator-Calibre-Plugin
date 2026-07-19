@@ -41,7 +41,8 @@ class ChatgptTranslate(GenAI):
         'Websites\' URLs/addresses should be preserved as is in the '
         'translation\'s output. Do not omit any part of the content, even if '
         'it seems unimportant. RESPOND ONLY with the translation text, no '
-        'formatting, no explanations, no additional commentary whatsoever. ')
+        'formatting, no explanations, no additional commentary whatsoever. '
+        + GenAI.literal_person_name_rule)
 
     samplings = ['temperature', 'top_p']
     sampling = 'temperature'

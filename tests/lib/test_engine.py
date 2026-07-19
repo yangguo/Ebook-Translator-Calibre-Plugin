@@ -409,6 +409,28 @@ class TestBase(unittest.TestCase):
                 self.assertEqual(expected, self.translator.allow_raw())
 
 
+PERSON_NAME_RULE = (
+    'Translate personal names using only the name components explicitly '
+    'present in the source. Never infer, expand, or complete a missing given '
+    'name or family name from context, prior knowledge, or the identity of a '
+    'known person. If the source contains only a family name or only a given '
+    'name, preserve that same scope in the translation.')
+
+
+class TestGenAIPrompts(unittest.TestCase):
+    def test_default_ai_prompts_preserve_partial_person_names(self):
+        for engine in (ChatgptTranslate, ClaudeTranslate, GeminiTranslate):
+            with self.subTest(engine=engine.name):
+                self.assertIn(PERSON_NAME_RULE, engine.prompt)
+
+    def test_custom_ai_prompts_remain_unchanged(self):
+        custom_prompt = 'Translate <slang> to <tlang> exactly as requested.'
+        for engine in (ChatgptTranslate, ClaudeTranslate, GeminiTranslate):
+            with self.subTest(engine=engine.name):
+                with patch.object(engine, 'config', {'prompt': custom_prompt}):
+                    self.assertEqual(custom_prompt, engine().prompt)
+
+
 class TestDeepl(unittest.TestCase):
     def setUp(self):
         DeeplTranslate.set_config({'api_keys': ['a', 'b', 'c']})
@@ -467,7 +489,7 @@ class TestChatgptTranslate(unittest.TestCase):
             'preserved as is in the translation\'s output. Do not omit any '
             'part of the content, even if it seems unimportant. RESPOND ONLY '
             'with the translation text, no formatting, no explanations, '
-            'no additional commentary whatsoever. ')
+            'no additional commentary whatsoever. ') + PERSON_NAME_RULE + ' '
 
     def test_created_engine(self):
         self.assertIsInstance(self.translator, Base)
@@ -972,7 +994,7 @@ class TestAzureChatgptTranslate(unittest.TestCase):
             'preserved as is in the translation\'s output. Do not omit any '
             'part of the content, even if it seems unimportant. RESPOND ONLY '
             'with the translation text, no formatting, no explanations, '
-            'no additional commentary whatsoever. ')
+            'no additional commentary whatsoever. ') + PERSON_NAME_RULE + ' '
         data = json.dumps({
             'stream': True,
             'messages': [
@@ -1031,7 +1053,7 @@ class TestClaudeTranslate(unittest.TestCase):
             'do not add any prefix or suffix to the translated content. Websites\' '
             'URLs/addresses should be preserved as is in the translation\'s output. '
             'Do not omit any part of the content, even if it seems unimportant. '
-            )
+            ) + PERSON_NAME_RULE + ' '
         data = json.dumps({
             'stream': False,
             'max_tokens': 4096,
@@ -1092,7 +1114,8 @@ class TestClaudeTranslate(unittest.TestCase):
             'given content. In your answer do not add any prefix or suffix to '
             'the translated content. Websites\' URLs/addresses should be '
             'preserved as is in the translation\'s output. Do not omit any '
-            'part of the content, even if it seems unimportant. ')
+            'part of the content, even if it seems unimportant. '
+            ) + PERSON_NAME_RULE + ' '
         data = json.dumps({
             'stream': True,
             'max_tokens': 4096,

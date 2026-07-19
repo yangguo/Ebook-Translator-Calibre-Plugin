@@ -39,7 +39,7 @@ class ClaudeTranslate(GenAI):
         'answer do not add any prefix or suffix to the translated content. '
         'Websites\' URLs/addresses should be preserved as is in the '
         'translation\'s output. Do not omit any part of the content, even if '
-        'it seems unimportant. ')
+        'it seems unimportant. ' + GenAI.literal_person_name_rule)
 
     samplings = ['temperature', 'top_p']
     sampling = 'temperature'
