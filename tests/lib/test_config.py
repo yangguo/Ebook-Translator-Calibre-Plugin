@@ -24,6 +24,7 @@ class TestFunction(unittest.TestCase):
             'proxy_setting': {},
             'cache_enabled': True,
             'cache_path': None,
+            'cache_migration_version': 0,
             'log_translation': True,
             'show_notification': True,
             'translation_position': None,

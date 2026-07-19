@@ -3,11 +3,11 @@ import re
 import json
 import shutil
 import sqlite3
-import sys
 import os.path
 import tempfile
 from datetime import datetime
 from glob import glob
+from pathlib import Path
 
 from calibre.utils.localization import _  # type: ignore
 
@@ -16,6 +16,14 @@ from .config import get_config
 
 
 load_translations()  # type: ignore
+
+
+LEGACY_CACHE_DIRNAME = 'com.bookfere.Calibre.EbookTranslator'
+CACHE_COLUMNS = (
+    'id', 'md5', 'raw', 'original', 'ignored', 'attributes', 'page',
+    'translation', 'engine_name', 'target_lang')
+INFO_COLUMNS = ('key', 'value')
+CACHE_MIGRATION_VERSION = 1
 
 
 class Paragraph:
@@ -69,42 +77,177 @@ class Paragraph:
 
 
 def default_cache_path():
-    if sys.platform == 'win32':
-        # Use LOCALAPPDATA for Windows to avoid temp directory changes
-        local_appdata = os.environ.get('LOCALAPPDATA')
-        if local_appdata:
-            path = os.path.join(
-                local_appdata,
-                'calibre-cache',
-                'plugins',
-                'ebook-translator')
-        else:
-            # Fallback to user profile if LOCALAPPDATA is not available
-            path = os.path.join(
-                os.path.expanduser('~'),
-                'AppData',
-                'Local',
-                'calibre-cache',
-                'plugins',
-                'ebook-translator')
-    else:
-        # For macOS and Linux, keep using temp directory
-        path = os.path.join(
-            tempfile.gettempdir(), 'com.bookfere.Calibre.EbookTranslator')
+    from calibre.constants import cache_dir  # type: ignore
 
-    if not os.path.exists(path):
-        os.makedirs(path, exist_ok=True)
+    path = os.path.join(cache_dir(), 'plugins', 'ebook-translator')
+    os.makedirs(path, exist_ok=True)
     return path
+
+
+def _is_legacy_cache_path(path):
+    return os.path.basename(os.path.normpath(path)) == LEGACY_CACHE_DIRNAME
+
+
+def discover_legacy_cache_roots(configured_path=None):
+    candidates = []
+    if configured_path and _is_legacy_cache_path(configured_path):
+        candidates.append(configured_path)
+    candidates.append(os.path.join(tempfile.gettempdir(), LEGACY_CACHE_DIRNAME))
+
+    roots = []
+    seen = set()
+    for candidate in candidates:
+        normalized = os.path.normpath(os.path.abspath(candidate))
+        identity = os.path.normcase(os.path.realpath(normalized))
+        if identity in seen or not os.path.isdir(normalized):
+            continue
+        seen.add(identity)
+        roots.append(normalized)
+    return roots
+
+
+def _read_only_cache_database(path):
+    uri = Path(path).absolute().as_uri() + '?mode=ro'
+    return sqlite3.connect(uri, uri=True)
+
+
+def _valid_cache_database(path):
+    connection = None
+    try:
+        connection = _read_only_cache_database(path)
+        if connection.execute('PRAGMA quick_check').fetchone() != ('ok',):
+            return False
+        tables = {
+            row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {'cache', 'info'}.issubset(tables):
+            return False
+        cache_columns = tuple(
+            row[1] for row in connection.execute('PRAGMA table_info(cache)'))
+        info_columns = tuple(
+            row[1] for row in connection.execute('PRAGMA table_info(info)'))
+        return (
+            cache_columns == CACHE_COLUMNS
+            and info_columns == INFO_COLUMNS)
+    except (OSError, sqlite3.DatabaseError):
+        return False
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def _merge_cache_database(source, destination):
+    if not _valid_cache_database(source):
+        return False
+
+    destination_dir = os.path.dirname(destination)
+    staging = destination + '.migrating'
+    try:
+        if destination_dir:
+            os.makedirs(destination_dir, exist_ok=True)
+        if not os.path.exists(destination):
+            shutil.copy2(source, staging)
+            if not _valid_cache_database(staging):
+                return False
+            os.replace(staging, destination)
+            return True
+    except (OSError, sqlite3.DatabaseError):
+        return False
+    finally:
+        if os.path.exists(staging):
+            try:
+                os.remove(staging)
+            except OSError:
+                pass
+
+    if not _valid_cache_database(destination):
+        return False
+
+    source_connection = None
+    destination_connection = None
+    try:
+        source_connection = _read_only_cache_database(source)
+        destination_connection = sqlite3.connect(destination)
+        destination_connection.execute('BEGIN')
+        placeholders = ', '.join(['?'] * len(CACHE_COLUMNS))
+        columns = ', '.join(CACHE_COLUMNS)
+        source_rows = source_connection.execute(
+            'SELECT %s FROM cache' % columns).fetchall()
+        for row in source_rows:
+            destination_connection.execute(
+                'INSERT INTO cache(%s) VALUES (%s) '
+                'ON CONFLICT DO NOTHING' % (columns, placeholders), row)
+            translation = row[7]
+            if translation is None or not str(translation).strip():
+                continue
+            destination_connection.execute(
+                'UPDATE cache '
+                'SET translation=?, engine_name=?, target_lang=? '
+                'WHERE (id=? OR md5=?) '
+                "AND (translation IS NULL OR TRIM(translation)='')",
+                (translation, row[8], row[9], row[0], row[1]))
+
+        for row in source_connection.execute(
+                'SELECT key, value FROM info').fetchall():
+            destination_connection.execute(
+                'INSERT INTO info(key, value) VALUES (?, ?) '
+                'ON CONFLICT DO NOTHING', row)
+        destination_connection.commit()
+        return True
+    except (OSError, sqlite3.DatabaseError):
+        if destination_connection is not None:
+            try:
+                destination_connection.rollback()
+            except sqlite3.DatabaseError:
+                pass
+        return False
+    finally:
+        if source_connection is not None:
+            source_connection.close()
+        if destination_connection is not None:
+            destination_connection.close()
+
+
+def migrate_legacy_caches(destination_root, legacy_roots=None):
+    roots = (
+        discover_legacy_cache_roots()
+        if legacy_roots is None else legacy_roots)
+    destination_cache = os.path.join(destination_root, 'cache')
+    destination_identity = os.path.normcase(
+        os.path.realpath(os.path.abspath(destination_root)))
+    seen = set()
+    for root in roots:
+        root_identity = os.path.normcase(
+            os.path.realpath(os.path.abspath(root)))
+        if root_identity in seen or root_identity == destination_identity:
+            continue
+        seen.add(root_identity)
+        for source in sorted(glob(os.path.join(root, 'cache', '*.db'))):
+            destination = os.path.join(
+                destination_cache, os.path.basename(source))
+            _merge_cache_database(source, destination)
 
 
 def custom_cache_path():
     config = get_config()
     path = config.get('cache_path')
-    if path and os.path.exists(path):
+    migration_version = config.get('cache_migration_version') or 0
+    if (path and os.path.exists(path)
+            and not _is_legacy_cache_path(path)):
+        if migration_version < CACHE_MIGRATION_VERSION:
+            config.save(cache_migration_version=CACHE_MIGRATION_VERSION)
         return path
-    path = default_cache_path()
-    config.save(cache_path=path)
-    return path
+
+    stable_path = default_cache_path()
+    if migration_version < CACHE_MIGRATION_VERSION:
+        legacy_roots = discover_legacy_cache_roots(path)
+        migrate_legacy_caches(stable_path, legacy_roots)
+        config.save(
+            cache_path=stable_path,
+            cache_migration_version=CACHE_MIGRATION_VERSION)
+    elif path != stable_path:
+        config.save(cache_path=stable_path)
+    return stable_path
 
 
 class TranslationCache:
