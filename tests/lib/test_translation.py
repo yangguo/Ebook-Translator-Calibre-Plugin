@@ -149,6 +149,17 @@ class TestTranslation(unittest.TestCase):
 
         self.assertEqual('Sorry，这正是因为我读过她的文字。', result)
 
+    def test_translate_text_accepts_token_limit_with_fallback(self):
+        fallback = Mock()
+        self.translator.translate.side_effect = Exception('primary failed')
+        fallback.translate.return_value = 'fallback result'
+        translation = Translation(
+            self.translator, self.glossary, fallback, ['cannot translate'],
+            token_limit=100)
+
+        self.assertEqual('fallback result', translation.translate_text(0, 'text'))
+        fallback.translate.assert_called_once_with('text')
+
     def test_translate_text_uses_fallback_when_primary_returns_empty_text(self):
         fallback = Mock()
         self.translator.translate.return_value = '  \n'

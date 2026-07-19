@@ -73,7 +73,7 @@ class ProgressBar:
 
 class Translation:
     def __init__(self, translator, glossary, fallback_translator=None,
-                 refusal_keywords=None):
+                 refusal_keywords=None, token_limit=0):
         self.translator = translator
         self.glossary = glossary
         self.fallback_translator = fallback_translator
