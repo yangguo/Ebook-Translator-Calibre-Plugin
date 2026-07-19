@@ -417,13 +417,11 @@ class AdvancedTranslation(QDialog):
         self.editor_worker = EditorWorker()
         self.editor_worker.moveToThread(self.editor_thread)
         self.editor_thread.finished.connect(self.editor_worker.deleteLater)
-        self.editor_thread.start()
 
         self.trans_worker = TranslationWorker(self.current_engine, self.ebook)
         self.trans_worker.close.connect(self.done)
         self.trans_worker.moveToThread(self.trans_thread)
         self.trans_thread.finished.connect(self.trans_worker.deleteLater)
-        self.trans_thread.start()
 
         self.preparation_worker = PreparationWorker(
             self.current_engine, self.ebook)
@@ -431,7 +429,6 @@ class AdvancedTranslation(QDialog):
         self.preparation_worker.moveToThread(self.preparation_thread)
         self.preparation_thread.finished.connect(
             self.preparation_worker.deleteLater)
-        self.preparation_thread.start()
 
         layout = QVBoxLayout(self)
 
@@ -503,6 +500,10 @@ class AdvancedTranslation(QDialog):
             self.stack.setCurrentWidget(self.panel)
             self.table.setFocus(Qt.OtherFocusReason)
         self.preparation_worker.finished.connect(prepare_table_layout)
+
+        self.editor_thread.start()
+        self.trans_thread.start()
+        self.preparation_thread.start()
         self.preparation_worker.start.emit()
 
     def layout_progress(self):

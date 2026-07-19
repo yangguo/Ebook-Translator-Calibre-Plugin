@@ -142,7 +142,6 @@ class ChatgptBatchTranslationManager(QDialog):
         self.batch_worker = ChatgptBatchTranslationWorker(translator)
         self.batch_worker.moveToThread(self.batch_thread)
         self.batch_thread.finished.connect(self.batch_worker.deleteLater)
-        self.batch_thread.start()
 
         self.stack = QStackedLayout(self)
         self.stack.setContentsMargins(100, 30, 30, 30)
@@ -188,10 +187,11 @@ class ChatgptBatchTranslationManager(QDialog):
             self.cache.update_paragraph(paragraph)
         self.batch_worker.paragraph_sig.connect(apply_paragraph)
 
+        self.batch_worker.finished.connect(lambda: self.done(0))
+
+        self.batch_thread.start()
         if self.batch_id is not None:
             self.batch_worker.check.emit()
-
-        self.batch_worker.finished.connect(lambda: self.done(0))
 
     def layout_create(self):
         title = QLabel(_('Create a new batch translation'))

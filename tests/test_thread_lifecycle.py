@@ -1,4 +1,8 @@
+import subprocess
+import sys
+import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -44,6 +48,22 @@ class TestDialogThreadOwnership(unittest.TestCase):
                 with self.subTest(dialog=dialog_class.__name__,
                                   attribute=attribute):
                     self.assertNotIn(attribute, dialog_class.__dict__)
+
+    def test_late_constructor_failures_do_not_leave_running_threads(self):
+        probe_path = Path.cwd() / 'tests' / 'qt_constructor_probe.py'
+        for dialog_name in ('advanced', 'batch', 'engine', 'setting'):
+            with self.subTest(dialog=dialog_name):
+                result = subprocess.run(
+                    [sys.executable, '-e', str(probe_path), '--', dialog_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                output = result.stdout + result.stderr
+                self.assertEqual(0, result.returncode, output)
+                self.assertIn(
+                    'constructor-failure-cleanup-ok:%s' % dialog_name,
+                    output)
 
 
 class TestWorkerExceptionCleanup(unittest.TestCase):
@@ -180,6 +200,22 @@ class TestWorkerExceptionCleanup(unittest.TestCase):
 
 
 class TestDialogShutdown(unittest.TestCase):
+    def test_active_network_close_defers_in_real_qt_threads(self):
+        probe_path = Path.cwd() / 'tests' / 'qt_active_close_probe.py'
+        for dialog_name in ('engine', 'setting'):
+            with self.subTest(dialog=dialog_name):
+                result = subprocess.run(
+                    [sys.executable, '-e', str(probe_path), '--', dialog_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                output = result.stdout + result.stderr
+                self.assertEqual(0, result.returncode, output)
+                self.assertIn(
+                    'active-close-cleanup-ok:%s' % dialog_name,
+                    output)
+
     def test_advanced_dialog_stops_threads_before_done(self):
         events = []
         dialog = SimpleNamespace(
@@ -229,9 +265,15 @@ class TestDialogShutdown(unittest.TestCase):
         events = []
         dialog = SimpleNamespace(
             events=events,
+            _pending_done_result=None,
+            _done_completed=False,
+            usage_worker=SimpleNamespace(on_working=False),
+            translate_worker=SimpleNamespace(on_working=False),
             usage_thread=RecordingThread('usage', events),
             translation_thread=RecordingThread('translation', events),
         )
+        dialog._finalize_done = lambda result: EngineTester._finalize_done(
+            dialog, result)
 
         with patch.object(engine, 'QDialog', RecordingDialog):
             EngineTester.done(dialog, 3)
@@ -244,12 +286,54 @@ class TestDialogShutdown(unittest.TestCase):
             ('dialog', 'done', 3),
         ], events)
 
+    def test_engine_tester_defers_close_while_network_work_is_active(self):
+        events = []
+        translate_worker = SimpleNamespace(on_working=True)
+        dialog = SimpleNamespace(
+            events=events,
+            _pending_done_result=None,
+            _done_completed=False,
+            usage_worker=SimpleNamespace(on_working=False),
+            translate_worker=translate_worker,
+            usage_thread=RecordingThread('usage', events),
+            translation_thread=RecordingThread('translation', events),
+        )
+        dialog._finalize_done = lambda result: EngineTester._finalize_done(
+            dialog, result)
+
+        with patch.object(engine, 'QDialog', RecordingDialog):
+            started = time.monotonic()
+            EngineTester.done(dialog, 4)
+            elapsed = time.monotonic() - started
+            EngineTester.done(dialog, 8)
+
+            self.assertLess(elapsed, 0.1)
+            self.assertEqual([], events)
+            self.assertEqual(4, dialog._pending_done_result)
+
+            translate_worker.on_working = False
+            EngineTester._complete_pending_done(dialog)
+            EngineTester._complete_pending_done(dialog)
+
+        self.assertEqual([
+            ('usage', 'quit'),
+            ('usage', 'wait'),
+            ('translation', 'quit'),
+            ('translation', 'wait'),
+            ('dialog', 'done', 4),
+        ], events)
+
     def test_settings_dialog_stops_thread_before_done(self):
         events = []
         dialog = SimpleNamespace(
             events=events,
+            _pending_done_result=None,
+            _done_completed=False,
+            model_worker=SimpleNamespace(on_working=False),
             model_thread=RecordingThread('model', events),
         )
+        dialog._finalize_done = lambda result: TranslationSetting._finalize_done(
+            dialog, result)
 
         with patch.object(setting, 'QDialog', RecordingDialog):
             TranslationSetting.done(dialog, 9)
@@ -258,4 +342,37 @@ class TestDialogShutdown(unittest.TestCase):
             ('model', 'quit'),
             ('model', 'wait'),
             ('dialog', 'done', 9),
+        ], events)
+
+    def test_settings_dialog_defers_close_while_model_fetch_is_active(self):
+        events = []
+        model_worker = SimpleNamespace(on_working=True)
+        dialog = SimpleNamespace(
+            events=events,
+            _pending_done_result=None,
+            _done_completed=False,
+            model_worker=model_worker,
+            model_thread=RecordingThread('model', events),
+        )
+        dialog._finalize_done = lambda result: TranslationSetting._finalize_done(
+            dialog, result)
+
+        with patch.object(setting, 'QDialog', RecordingDialog):
+            started = time.monotonic()
+            TranslationSetting.done(dialog, 6)
+            elapsed = time.monotonic() - started
+            TranslationSetting.done(dialog, 2)
+
+            self.assertLess(elapsed, 0.1)
+            self.assertEqual([], events)
+            self.assertEqual(6, dialog._pending_done_result)
+
+            model_worker.on_working = False
+            TranslationSetting._complete_pending_done(dialog)
+            TranslationSetting._complete_pending_done(dialog)
+
+        self.assertEqual([
+            ('model', 'quit'),
+            ('model', 'wait'),
+            ('dialog', 'done', 6),
         ], events)

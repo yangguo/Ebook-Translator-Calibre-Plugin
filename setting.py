@@ -1,6 +1,7 @@
 import re
 import os
 import os.path
+from threading import Lock
 
 from qt.core import (  # type: ignore
     Qt, QLabel, QDialog, QWidget, QLineEdit, QPushButton, QPlainTextEdit,
@@ -76,7 +77,19 @@ class ModelWorker(QObject):
     def __init__(self):
         QObject.__init__(self)
         self.log = log
+        self._pending_lock = Lock()
+        self._pending_requests = 0
         self.start.connect(self.get_models)
+
+    @property
+    def on_working(self):
+        with self._pending_lock:
+            return self._pending_requests > 0
+
+    def request(self, engine_class):
+        with self._pending_lock:
+            self._pending_requests += 1
+        self.start.emit(engine_class)
 
     @pyqtSlot(object)
     def get_models(self, engine_class):
@@ -90,7 +103,11 @@ class ModelWorker(QObject):
             error = traceback_error()
             self.log.error('Failed to fetch models: %s' % error)
             self.success.emit(False, error)
-        self.finished.emit()
+        finally:
+            with self._pending_lock:
+                if self._pending_requests > 0:
+                    self._pending_requests -= 1
+            self.finished.emit()
 
 
 def layout_scroll_area(name):
@@ -127,6 +144,8 @@ class TranslationSetting(QDialog):
     def __init__(self, plugin, parent, icon):
         QDialog.__init__(self, parent)
         self.model_thread = QThread(self)
+        self._pending_done_result = None
+        self._done_completed = False
         self.plugin = plugin
         self.icon = icon
         self.alert = AlertMessage(self)
@@ -138,9 +157,10 @@ class TranslationSetting(QDialog):
         self.model_worker = ModelWorker()
         self.model_worker.moveToThread(self.model_thread)
         self.model_thread.finished.connect(self.model_worker.deleteLater)
-        self.model_thread.start()
 
         self.main_layout()
+        self.model_worker.finished.connect(self._complete_pending_done)
+        self.model_thread.start()
 
     def _divider(self):
         divider = QFrame()
@@ -701,7 +721,7 @@ class TranslationSetting(QDialog):
             genai_model_input.setVisible(False)
             self.current_engine.set_config(self.get_engine_config())
             self.model_fetch_state.begin(manual)
-            self.model_worker.start.emit(self.current_engine)
+            self.model_worker.request(self.current_engine)
 
         def manual_fetch_ai_models():
             if self.api_keys.toPlainText().strip() != '':
@@ -1594,7 +1614,27 @@ class TranslationSetting(QDialog):
             QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         layout.setLabelAlignment(Qt.AlignRight)
 
-    def done(self, result):
+    @pyqtSlot()
+    def _complete_pending_done(self):
+        if self._pending_done_result is None or self.model_worker.on_working:
+            return
+        result = self._pending_done_result
+        self._pending_done_result = None
+        self._finalize_done(result)
+
+    def _finalize_done(self, result):
+        if self._done_completed:
+            return
         self.model_thread.quit()
         self.model_thread.wait()
+        self._done_completed = True
         QDialog.done(self, result)
+
+    def done(self, result):
+        if self._done_completed:
+            return
+        if self.model_worker.on_working:
+            if self._pending_done_result is None:
+                self._pending_done_result = result
+            return
+        self._finalize_done(result)

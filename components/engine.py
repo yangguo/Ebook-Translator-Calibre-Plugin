@@ -1,5 +1,6 @@
 import time
 import uuid
+from threading import Lock
 from types import GeneratorType
 
 from qt.core import (  # type: ignore
@@ -52,14 +53,39 @@ class EngineWorker(QObject):
     translate = pyqtSignal(str)
     result = pyqtSignal(str)
     complete = pyqtSignal()
+    finished = pyqtSignal()
     check = pyqtSignal()
     usage = pyqtSignal(object)
 
     def __init__(self, translator):
         QObject.__init__(self)
         self.translator = translator
+        self._pending_lock = Lock()
+        self._pending_requests = 0
         self.translate.connect(self.translate_text)
         self.check.connect(self.check_usage)
+
+    @property
+    def on_working(self):
+        with self._pending_lock:
+            return self._pending_requests > 0
+
+    def _begin_request(self):
+        with self._pending_lock:
+            self._pending_requests += 1
+
+    def _finish_request(self):
+        with self._pending_lock:
+            if self._pending_requests > 0:
+                self._pending_requests -= 1
+
+    def request_translation(self, text):
+        self._begin_request()
+        self.translate.emit(text)
+
+    def request_usage(self):
+        self._begin_request()
+        self.check.emit()
 
     @pyqtSlot(str)
     def translate_text(self, text):
@@ -84,10 +110,19 @@ class EngineWorker(QObject):
             error_message = traceback_error()
             self.result.emit(error_message)
             log.error(error_message)
+        finally:
+            self._finish_request()
+            self.finished.emit()
 
     @pyqtSlot()
     def check_usage(self):
-        self.usage.emit(self.translator.get_usage())
+        try:
+            self.usage.emit(self.translator.get_usage())
+        except Exception:
+            log.error(traceback_error())
+        finally:
+            self._finish_request()
+            self.finished.emit()
 
 
 class EngineTester(QDialog):
@@ -95,6 +130,8 @@ class EngineTester(QDialog):
         QDialog.__init__(self, parent)
         self.usage_thread = QThread(self)
         self.translation_thread = QThread(self)
+        self._pending_done_result = None
+        self._done_completed = False
         self.parent = parent
         self.translator = translator
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -104,6 +141,10 @@ class EngineTester(QDialog):
         # self.setMaximumHeight(300)
         self.layout()
         self.show()
+        self.usage_worker.finished.connect(self._complete_pending_done)
+        self.translate_worker.finished.connect(self._complete_pending_done)
+        self.usage_thread.start()
+        self.translation_thread.start()
 
     def layout(self):
         layout = QGridLayout(self)
@@ -152,7 +193,6 @@ class EngineTester(QDialog):
         self.usage_worker = EngineWorker(self.translator)
         self.usage_worker.moveToThread(self.usage_thread)
         self.usage_thread.finished.connect(self.usage_worker.deleteLater)
-        self.usage_thread.start()
 
         def check_usage(text):
             if text is not None:
@@ -161,28 +201,53 @@ class EngineTester(QDialog):
             else:
                 usage.setVisible(False)
         self.usage_worker.usage.connect(check_usage)
-        self.usage_worker.check.emit()
+        self._request_usage()
 
         self.translate_worker = EngineWorker(self.translator)
         self.translate_worker.moveToThread(self.translation_thread)
         self.translation_thread.finished.connect(
             self.translate_worker.deleteLater)
-        self.translation_thread.start()
 
         self.translate_worker.clear.connect(target.clear)
         self.translate_worker.result.connect(target.insertPlainText)
-        self.translate_worker.complete.connect(self.usage_worker.check.emit)
+        self.translate_worker.complete.connect(self._request_usage)
 
         def test_translate():
-            self.translate_worker.translate.emit(source.toPlainText())
+            self.translate_worker.request_translation(source.toPlainText())
         translate.clicked.connect(test_translate)
 
-    def done(self, result):
+    @pyqtSlot()
+    def _request_usage(self):
+        self.usage_worker.request_usage()
+
+    @pyqtSlot()
+    def _complete_pending_done(self):
+        if self._pending_done_result is None:
+            return
+        if self.usage_worker.on_working or self.translate_worker.on_working:
+            return
+        result = self._pending_done_result
+        self._pending_done_result = None
+        self._finalize_done(result)
+
+    def _finalize_done(self, result):
+        if self._done_completed:
+            return
         self.usage_thread.quit()
         self.usage_thread.wait()
         self.translation_thread.quit()
         self.translation_thread.wait()
+        self._done_completed = True
         QDialog.done(self, result)
+
+    def done(self, result):
+        if self._done_completed:
+            return
+        if self.usage_worker.on_working or self.translate_worker.on_working:
+            if self._pending_done_result is None:
+                self._pending_done_result = result
+            return
+        self._finalize_done(result)
 
 
 class ManageCustomEngine(QDialog):
