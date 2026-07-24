@@ -41,6 +41,12 @@ class ModelFetchState:
         return not success and manual
 
 
+def should_auto_fetch_models(engine_class):
+    """Only auto-fetch models from an engine's built-in endpoint."""
+    endpoint = engine_class.config.get('endpoint')
+    return not endpoint or endpoint == engine_class.endpoint
+
+
 class EngineConfigBindings:
     def __init__(self, current_engine):
         self.current_engine = current_engine
@@ -744,6 +750,7 @@ class TranslationSetting(QDialog):
             if issubclass(self.current_engine, GenAI) \
                     and self.tabs.currentIndex() != 0 \
                     and len(self.current_engine.models) < 1 \
+                    and should_auto_fetch_models(self.current_engine) \
                     and self.api_keys.toPlainText().strip() != '':
                 fetch_ai_models()
             else:
