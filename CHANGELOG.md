@@ -1,3 +1,12 @@
+## v2.5.1
+
+Fixed automatic GenAI model discovery for OpenAI-compatible custom endpoints.
+When a custom endpoint is configured, opening the translation settings no
+longer sends an automatic request to `/v1/models`; users can still refresh the
+model list manually when their provider supports that endpoint.
+
+---
+
 ## v2.5.0
 
 Added features and fixed bugs as follows:

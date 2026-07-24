@@ -82,7 +82,7 @@ class TestReleaseMetadata(unittest.TestCase):
                 for target in node.targets)
         )
 
-        self.assertEqual(ast.literal_eval(version), (2, 5, 0))
+        self.assertEqual(ast.literal_eval(version), (2, 5, 1))
 
     def test_release_workflow_archives_head_and_publishes_checksum(self):
         workflow = (ROOT / '.github/workflows/stable-release.yml').read_text(
@@ -100,7 +100,8 @@ class TestReleaseMetadata(unittest.TestCase):
 
     def test_v250_release_notes_include_upgrade_and_installation_contract(self):
         changelog = (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
-        release_notes = changelog.split('\n---\n', 1)[0]
+        release_notes = changelog.split('## v2.5.0', 1)[1].split(
+            '\n---\n', 1)[0]
         required_text = (
             '2232a7932ad51060611ae485c7d3fd17016dbef0',
             'same plugin identifier',
