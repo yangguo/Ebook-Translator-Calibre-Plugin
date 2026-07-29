@@ -13,6 +13,7 @@ from ..lib.utils import request
 from ..lib.exception import UnsupportedModel
 
 from .genai import GenAI
+from .base import PromptContext
 from .languages import google
 
 
@@ -49,6 +50,7 @@ class ChatgptTranslate(GenAI):
     temperature = 1.0
     top_p = 1.0
     stream = True
+    supports_prompt_context = True
 
     models: list[str] = []
     # TODO: Handle the default model more appropriately.
@@ -72,7 +74,7 @@ class ChatgptTranslate(GenAI):
             proxy_uri=self.proxy_uri)
         return [item['id'] for item in json.loads(response).get('data')]
 
-    def get_prompt(self):
+    def get_prompt(self, context=None):
         prompt = self.prompt.replace('<tlang>', self.target_lang)
         if self._is_auto_lang():
             prompt = prompt.replace('<slang>', 'detected language')
@@ -82,7 +84,7 @@ class ChatgptTranslate(GenAI):
         if self.merge_enabled:
             prompt += (' Ensure that placeholders matching the pattern '
                        '{{id_\\d+}} in the content are retained.')
-        return prompt
+        return context.apply(prompt) if context is not None else prompt
 
     def get_headers(self):
         return {
@@ -91,11 +93,11 @@ class ChatgptTranslate(GenAI):
             'User-Agent': 'Ebook-Translator/%s' % EbookTranslator.__version__
         }
 
-    def get_body(self, text):
+    def get_body(self, text, context=None):
         body: dict[str, Any] = {
             'model': self.model,
             'messages': [
-                {'role': 'system', 'content': self.get_prompt()},
+                {'role': 'system', 'content': self.get_prompt(context)},
                 {'role': 'user', 'content': text}
             ],
         }
@@ -106,6 +108,9 @@ class ChatgptTranslate(GenAI):
         sampling_value = getattr(self, self.sampling)
         body.update({self.sampling: sampling_value})
         return json.dumps(body)
+
+    def get_body_with_context(self, text, context: PromptContext):
+        return self.get_body(text, context)
 
     def get_result(self, response):
         if self.stream:

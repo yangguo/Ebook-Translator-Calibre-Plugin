@@ -28,3 +28,7 @@ class NoAvailableApiKey(TranslationCanceled):
 
 class UnsupportedModel(Exception):
     pass
+
+
+class UnsupportedPromptContext(Exception):
+    pass

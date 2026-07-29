@@ -19,6 +19,8 @@ from ...engines.openai import ChatgptTranslate, ChatgptBatchTranslate
 from ...engines.microsoft import AzureChatgptTranslate
 from ...engines.anthropic import ClaudeTranslate
 from ...engines.google import GeminiTranslate
+from ...engines.base import PromptContext
+from ...lib.exception import UnsupportedPromptContext
 from ...engines.custom import (
     create_engine_template, load_engine_data, CustomTranslate)
 
@@ -1299,6 +1301,43 @@ class TestGeminiTranslate(unittest.TestCase):
         self.assertEqual((7, 2, 9, False), (
             usage.input_tokens, usage.output_tokens,
             usage.total_tokens, usage.estimated))
+
+
+class TestPromptContext(unittest.TestCase):
+    def setUp(self):
+        for engine in (ChatgptTranslate, ClaudeTranslate, GeminiTranslate):
+            engine.set_config({'api_keys': ['key']})
+            engine.lang_codes = {
+                'source': {'English': 'EN'}, 'target': {'Chinese': 'ZH'}}
+
+    def test_context_suffix_is_local_to_openai_request(self):
+        translator = ChatgptTranslate()
+        translator.set_source_lang('English')
+        translator.set_target_lang('Chinese')
+        context = PromptContext(system_suffix=' Keep "Acme" unchanged.')
+
+        contextual = json.loads(translator.get_body_with_context('Hello', context))
+        plain = json.loads(translator.get_body('Hello'))
+
+        self.assertIn('Keep "Acme" unchanged.',
+                      contextual['messages'][0]['content'])
+        self.assertNotIn('Keep "Acme" unchanged.',
+                         plain['messages'][0]['content'])
+
+    def test_context_override_applies_to_claude_and_gemini(self):
+        context = PromptContext(system_override='Use this exact instruction.')
+        for engine in (ClaudeTranslate, GeminiTranslate):
+            translator = engine()
+            translator.set_source_lang('English')
+            translator.set_target_lang('Chinese')
+            body = json.loads(translator.get_body_with_context('Hello', context))
+            prompt = body.get('system') or body['contents'][0]['parts'][0]['text']
+            self.assertIn('Use this exact instruction.', prompt)
+
+    def test_unsupported_engine_rejects_context_before_request(self):
+        translator = Base()
+        with self.assertRaises(UnsupportedPromptContext):
+            translator.translate_with_context('Hello', PromptContext('Suffix'))
 
 
 class TestFunction(unittest.TestCase):

@@ -10,6 +10,7 @@ from ..lib.utils import request, traceback_error
 
 from .base import Base
 from .genai import GenAI
+from .base import PromptContext
 from .languages import google, gemini
 
 
@@ -344,6 +345,7 @@ class GeminiTranslate(GenAI):
     top_p: float = 1.0
     top_k = 1
     stream = True
+    supports_prompt_context = True
 
     models: list[str] = []
     # TODO: Handle the default model more appropriately.
@@ -358,7 +360,7 @@ class GeminiTranslate(GenAI):
         self.stream = self.config.get('stream', self.stream)
         self.model = self.config.get('model', self.model)
 
-    def _prompt(self, text):
+    def _prompt(self, text, context=None):
         prompt = self.prompt.replace('<tlang>', self.target_lang)
         if self._is_auto_lang():
             prompt = prompt.replace('<slang>', 'detected language')
@@ -369,6 +371,8 @@ class GeminiTranslate(GenAI):
             prompt += (
                 ' Ensure that placeholders matching the pattern {{id_\\d+}} '
                 'in the content are retained.')
+        if context is not None:
+            prompt = context.apply(prompt)
         return prompt + ' Start translating: ' + text
 
     def get_models(self):
@@ -397,10 +401,10 @@ class GeminiTranslate(GenAI):
     def get_headers(self):
         return {'Content-Type': 'application/json'}
 
-    def get_body(self, text):
+    def get_body(self, text, context=None):
         return json.dumps({
             "contents": [
-                {"role": "user", "parts": [{"text": self._prompt(text)}]},
+                {"role": "user", "parts": [{"text": self._prompt(text, context)}]},
             ],
             "generationConfig": {
                 # "stopSequences": ["Test"],
@@ -428,6 +432,9 @@ class GeminiTranslate(GenAI):
                 },
             ],
         })
+
+    def get_body_with_context(self, text, context: PromptContext):
+        return self.get_body(text, context)
 
     def get_result(self, response):
         if self.stream:

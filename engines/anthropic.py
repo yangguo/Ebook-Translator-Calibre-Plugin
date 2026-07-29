@@ -9,6 +9,7 @@ from .. import EbookTranslator
 from ..lib.utils import request
 
 from .genai import GenAI
+from .base import PromptContext
 from .languages import anthropic
 from .prompt_extensions import anthropic as anthropic_prompt_extension
 
@@ -47,6 +48,7 @@ class ClaudeTranslate(GenAI):
     top_p = 1.0
     top_k = 1
     stream = True
+    supports_prompt_context = True
 
     # event types for streaming are listed here:
     # https://docs.anthropic.com/en/api/messages-streaming
@@ -77,7 +79,7 @@ class ClaudeTranslate(GenAI):
         self.stream = self.config.get('stream', self.stream)
         self.model = self.config.get('model', self.model)
 
-    def _get_prompt(self):
+    def _get_prompt(self, context=None):
         prompt = self.prompt.replace('<tlang>', self.target_lang)
         if self._is_auto_lang():
             prompt = prompt.replace('<slang>', 'detected language')
@@ -92,7 +94,7 @@ class ClaudeTranslate(GenAI):
         if self.merge_enabled:
             prompt += (' Ensure that placeholders matching the pattern '
                        '{{id_\\d+}} in the content are retained.')
-        return prompt
+        return context.apply(prompt) if context is not None else prompt
 
     def get_models(self):
         model_endpoint = urljoin(self.endpoint, 'models')
@@ -118,19 +120,22 @@ class ClaudeTranslate(GenAI):
 
         return headers
 
-    def get_body(self, text):
+    def get_body(self, text, context=None):
         body = {
             'stream': self.stream,
             'max_tokens': 4096,
             'model': self.model,
             'top_k': self.top_k,
-            'system': self._get_prompt(),
+            'system': self._get_prompt(context),
             'messages': [{'role': 'user', 'content': text}]
         }
         sampling_value = getattr(self, self.sampling)
         body.update({self.sampling: sampling_value})
 
         return json.dumps(body)
+
+    def get_body_with_context(self, text, context: PromptContext):
+        return self.get_body(text, context)
 
     def get_result(self, response: Response | str) -> str:
         if self.stream:

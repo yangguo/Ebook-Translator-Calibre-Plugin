@@ -2,6 +2,7 @@ import socket
 import os.path
 import threading
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from mechanize import HTTPError
@@ -10,13 +11,25 @@ from calibre.utils.localization import _, lang_as_iso639_1  # type: ignore
 
 from ..lib.utils import log, traceback_error, request, socks_proxy
 from ..lib.fingerprint import sanitize_endpoint
-from ..lib.exception import UnexpectedResult
+from ..lib.exception import UnexpectedResult, UnsupportedPromptContext
 from ..lib.token_usage import TokenUsage, token_estimate
 
 from .languages import lang_directionality
 
 
 load_translations()  # type: ignore
+
+
+@dataclass(frozen=True)
+class PromptContext:
+    """Prompt additions that apply to one translation request only."""
+    system_suffix: str = ''
+    system_override: str | None = None
+
+    def apply(self, prompt):
+        if self.system_override is not None:
+            return self.system_override
+        return prompt + self.system_suffix
 
 
 class Base:
@@ -39,6 +52,7 @@ class Base:
     support_html = False
     placeholder = ('{{{{id_{}}}}}', r'({{\s*)+id\s*_\s*{}\s*(\s*}})+')
     using_tip = None
+    supports_prompt_context = False
 
     concurrency_limit: int = 0
     request_interval: float = 0.0
@@ -219,9 +233,21 @@ class Base:
         return self._get_source_code() == 'auto'
 
     def translate(self, content):
+        return self._translate(content)
+
+    def translate_with_context(self, content, context: PromptContext):
+        if not self.supports_prompt_context:
+            raise UnsupportedPromptContext(
+                'This translation engine does not support prompt context.')
+        return self._translate(content, context)
+
+    def _translate(self, content, context=None):
         response = None
         try:
-            body = self.get_body(content)
+            if context is None:
+                body = self.get_body(content)
+            else:
+                body = self.get_body_with_context(content, context)
             self._begin_token_request(body)
             params = {
                 'url': self.get_endpoint(),
@@ -249,7 +275,7 @@ class Base:
                 error_message += '\n\n' + response
             # Swap a valid API key if necessary.
             if self.need_swap_api_key(error_message) and self.swap_api_key():
-                return self.translate(content)
+                return self._translate(content, context)
             raise UnexpectedResult(
                 _('Can not parse returned response. Raw data: {}')
                 .format('\n\n' + error_message))
@@ -262,6 +288,9 @@ class Base:
 
     def get_body(self, text):
         return text
+
+    def get_body_with_context(self, text, context: PromptContext):
+        return self.get_body(text)
 
     def get_result(self, response):
         return response
