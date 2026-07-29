@@ -9,6 +9,7 @@ from mechanize import HTTPError
 from calibre.utils.localization import _, lang_as_iso639_1  # type: ignore
 
 from ..lib.utils import log, traceback_error, request, socks_proxy
+from ..lib.fingerprint import sanitize_endpoint
 from ..lib.exception import UnexpectedResult
 from ..lib.token_usage import TokenUsage, token_estimate
 
@@ -163,6 +164,23 @@ class Base:
 
     def get_target_lang(self) -> str:
         return self.target_lang
+
+    def cache_profile(self):
+        profile = {
+            'engine': self.name,
+            'endpoint': sanitize_endpoint(self.endpoint),
+            'source_lang': getattr(self, 'source_lang', None),
+            'target_lang': getattr(self, 'target_lang', None),
+            'merge_enabled': self.merge_enabled,
+        }
+        for key in ('model', 'prompt', 'sampling', 'temperature', 'top_p',
+                    'top_k'):
+            if hasattr(self, key):
+                profile[key] = getattr(self, key)
+        sampling = profile.get('sampling')
+        if sampling:
+            profile['sampling_value'] = getattr(self, sampling, None)
+        return profile
 
     def set_proxy(self, proxy_type: str, host: str, port: int):
         log.debug(f'Proxy - type: {proxy_type}, host: {host}, port: {port}')

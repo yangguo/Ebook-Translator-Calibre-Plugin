@@ -7,7 +7,7 @@ from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from qt.core import Qt  # type: ignore
 
@@ -150,7 +150,8 @@ class TestWorkerExceptionCleanup(unittest.TestCase):
             is_fresh=lambda: False,
             is_persistence=lambda: True,
         )
-        engine_class = SimpleNamespace(
+        engine_class = SimpleNamespace(name='engine')
+        translator = Mock(
             placeholder='placeholder', separator='separator', name='engine')
         worker = PreparationWorker(engine_class, Ebook())
         completions = []
@@ -160,8 +161,11 @@ class TestWorkerExceptionCleanup(unittest.TestCase):
 
         with patch.object(advanced, 'get_element_handler',
                           return_value=element_handler), \
+                patch.object(advanced, 'get_translator',
+                             return_value=translator), \
+                patch.object(advanced, 'build_translation_cache_identity',
+                             return_value=SimpleNamespace(value='cache-id')), \
                 patch.object(advanced, 'get_cache', return_value=cache), \
-                patch.object(advanced, 'uid', return_value='cache-id'), \
                 patch.object(advanced.time, 'sleep'):
             worker.prepare_ebook_data()
 

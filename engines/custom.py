@@ -117,6 +117,15 @@ class CustomTranslate(Base):
     def get_headers(self):
         return self.request.get('headers') or {}
 
+    def cache_profile(self):
+        profile = super().cache_profile()
+        profile.update({
+            'method': self.method,
+            'request_data': self.request.get('data'),
+            'response': self.response,
+        })
+        return profile
+
     def get_body(self, text):
         body = self.request.get('data')
         need_restore = isinstance(body, dict)

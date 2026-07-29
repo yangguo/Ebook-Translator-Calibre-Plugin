@@ -1,10 +1,14 @@
 import unittest
+from tempfile import TemporaryDirectory
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch, Mock, call
 
 from ...lib.utils import dummy
 from ...lib.translation import (
-    Glossary, ProgressBar, Translation, get_engine_class, get_translation)
+    Glossary, ProgressBar, Translation, build_translation_cache_identity,
+    get_engine_class, get_translation)
+from ...lib.utils import uid
 from ...lib.exception import TranslationCanceled, TranslationFailed
 from ...engines.base import Base
 from ...engines.anthropic import ClaudeTranslate
@@ -763,6 +767,38 @@ class TestTranslation(unittest.TestCase):
 
 
 class TestGetTranslation(unittest.TestCase):
+    def test_cache_identity_keeps_legacy_key_and_profiles_fallback(self):
+        primary = Mock()
+        primary.name = 'Primary'
+        primary.cache_profile.return_value = {'engine': 'Primary'}
+        fallback = Mock()
+        fallback.name = 'Fallback'
+        fallback.cache_profile.return_value = {'engine': 'Fallback'}
+        config = Mock()
+        config.get.side_effect = lambda key, default=None: {
+            'glossary_enabled': False,
+            'glossary_path': None,
+            'fallback_refusal_keywords': ['cannot translate'],
+            'structural_repair_enabled': True,
+            'structural_repair_attempts': 2,
+        }.get(key, default)
+
+        with TemporaryDirectory() as directory, \
+                patch(f'{module_name}.get_fallback_translator',
+                      return_value=fallback):
+            source = Path(directory) / 'book.epub'
+            source.write_bytes(b'book')
+            identity = build_translation_cache_identity(
+                str(source), primary, 'English', 'Chinese', '1800', '',
+                config)
+
+        self.assertEqual(
+            uid(str(source) + 'Primary' + 'Chinese' + '1800'),
+            identity.legacy_value)
+        self.assertEqual(64, len(identity.source_sha256))
+        self.assertNotEqual('', identity.profile_sha256)
+        self.assertNotEqual('', identity.value)
+
     def build_translation_with_limits(
             self, primary_free, primary_limit, fallback_free, fallback_limit):
         config = Mock()

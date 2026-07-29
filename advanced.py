@@ -12,11 +12,13 @@ from calibre.gui2 import I  # type: ignore
 from calibre.utils.localization import _  # type: ignore
 
 from . import EbookTranslator
-from .lib.utils import uid, traceback_error
+from .lib.utils import traceback_error
 from .lib.config import get_config
 from .lib.encodings import encoding_list
 from .lib.cache import Paragraph, get_cache
-from .lib.translation import get_engine_class, get_translator, get_translation
+from .lib.translation import (
+    build_translation_cache_identity, get_engine_class, get_translator,
+    get_translation)
 from .lib.element import get_element_handler
 from .lib.conversion import extract_item, extra_formats
 from .engines.openai import ChatgptTranslate, ChatgptBatchTranslate
@@ -103,25 +105,30 @@ class PreparationWorker(QObject):
 
     def _perform_work(self):
         input_path = self.ebook.get_input_path()
+        translator = get_translator(self.engine_class)
+        translator.set_source_lang(self.ebook.source_lang)
+        translator.set_target_lang(self.ebook.target_lang)
         element_handler = get_element_handler(
-            self.engine_class.placeholder, self.engine_class.separator,
+            translator.placeholder, translator.separator,
             self.ebook.target_direction)
         merge_length = str(element_handler.get_merge_length())
-        encoding = ''
-        if self.ebook.encoding.lower() != 'utf-8':
-            encoding = self.ebook.encoding.lower()
-        cache_id = uid(
-            input_path + self.engine_class.name + self.ebook.target_lang
-            + merge_length + encoding)
+        identity = build_translation_cache_identity(
+            input_path, translator, self.ebook.source_lang,
+            self.ebook.target_lang, merge_length, self.ebook.encoding)
+        cache_id = identity.value
         cache = get_cache(cache_id)
 
         if cache.is_fresh() or not cache.is_persistence():
             self.progress_detail.emit(
                 'Start processing the ebook: %s' % self.ebook.title)
             cache.set_info('title', self.ebook.title)
-            cache.set_info('engine_name', self.engine_class.name)
+            cache.set_info('engine_name', translator.name)
             cache.set_info('target_lang', self.ebook.target_lang)
             cache.set_info('merge_length', merge_length)
+            cache.set_info('source_sha256', identity.source_sha256)
+            cache.set_info('profile_sha256', identity.profile_sha256)
+            cache.set_info('quality_pipeline_version', '1')
+            cache.set_info('cache_identity_version', '1')
             cache.set_info('plugin_version', EbookTranslator.__version__)
             cache.set_info('calibre_version', __version__)
             # --------------------------

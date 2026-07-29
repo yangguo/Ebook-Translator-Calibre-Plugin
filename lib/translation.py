@@ -11,6 +11,7 @@ from ..engines.base import Base
 from ..engines.custom import CustomTranslate
 
 from .utils import log, sep, trim, dummy, traceback_error
+from .fingerprint import build_cache_identity, build_translation_profile
 from .config import get_config
 from .exception import TranslationFailed, TranslationCanceled
 from .handler import Handler
@@ -461,18 +462,44 @@ def effective_token_limit(*engines):
     return min(limits) if limits else 0
 
 
+def get_fallback_translator(translator, config=None):
+    config = config or get_config()
+    fallback_engine = config.get('fallback_engine')
+    if not fallback_engine or fallback_engine == translator.name:
+        return None
+    fallback_class = get_engine_class(fallback_engine)
+    fallback_translator = get_translator(fallback_class)
+    fallback_translator.set_source_lang(translator.source_lang)
+    fallback_translator.set_target_lang(translator.target_lang)
+    return fallback_translator
+
+
+def build_translation_cache_identity(
+        input_path, translator, source_lang, target_lang, merge_length,
+        encoding, config=None):
+    config = config or get_config()
+    fallback_translator = get_fallback_translator(translator, config)
+    glossary_path = config.get('glossary_path') \
+        if config.get('glossary_enabled') else None
+    profile = build_translation_profile(
+        translator, fallback_translator, source_lang, target_lang,
+        merge_length, encoding, glossary_path,
+        config.get('fallback_refusal_keywords') or [],
+        config.get('structural_repair_enabled', True),
+        config.get('structural_repair_attempts', 2))
+    legacy_encoding = '' if encoding.lower() == 'utf-8' else encoding.lower()
+    return build_cache_identity(
+        input_path, profile,
+        [input_path, translator.name, target_lang, str(merge_length),
+         legacy_encoding])
+
+
 def get_translation(translator, log=None):
     config = get_config()
     glossary = Glossary(translator.placeholder)
     if config.get('glossary_enabled'):
         glossary.load_from_file(config.get('glossary_path'))
-    fallback_translator = None
-    fallback_engine = config.get('fallback_engine')
-    if fallback_engine and fallback_engine != translator.name:
-        fallback_class = get_engine_class(fallback_engine)
-        fallback_translator = get_translator(fallback_class)
-        fallback_translator.set_source_lang(translator.source_lang)
-        fallback_translator.set_target_lang(translator.target_lang)
+    fallback_translator = get_fallback_translator(translator, config)
     translation = Translation(
         translator, glossary, fallback_translator,
         config.get('fallback_refusal_keywords') or [],

@@ -18,12 +18,13 @@ from calibre.ebooks.metadata.meta import (  # type: ignore
 from .. import EbookTranslator
 
 from .config import get_config
-from .utils import log, sep, uid, open_path, open_file
+from .utils import log, sep, open_path, open_file
 from .cache import get_cache
 from .element import (
     get_element_handler, get_srt_elements, get_toc_elements, get_page_elements,
     get_metadata_elements, get_pgn_elements)
-from .translation import get_translator, get_translation
+from .translation import (
+    build_translation_cache_identity, get_translator, get_translation)
 from .exception import ConversionAbort, TranslationCanceled
 
 
@@ -210,17 +211,20 @@ def convert_item(
         translator.get_iso639_target_code(target_lang))
 
     merge_length = str(element_handler.get_merge_length())
-    _encoding = ''
-    if encoding.lower() != 'utf-8':
-        _encoding = encoding.lower()
-    cache_id = uid(
-        input_path + translator.name + target_lang + merge_length + _encoding)
+    identity = build_translation_cache_identity(
+        input_path, translator, source_lang, target_lang, merge_length,
+        encoding)
+    cache_id = identity.value
     cache = get_cache(cache_id)
     cache.set_cache_only(cache_only)
     cache.set_info('title', ebook_title)
     cache.set_info('engine_name', translator.name)
     cache.set_info('target_lang', target_lang)
     cache.set_info('merge_length', merge_length)
+    cache.set_info('source_sha256', identity.source_sha256)
+    cache.set_info('profile_sha256', identity.profile_sha256)
+    cache.set_info('quality_pipeline_version', '1')
+    cache.set_info('cache_identity_version', '1')
     cache.set_info('plugin_version', EbookTranslator.__version__)
     cache.set_info('calibre_version', __version__)
 

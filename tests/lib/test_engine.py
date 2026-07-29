@@ -153,6 +153,24 @@ class TestBase(unittest.TestCase):
                 self.assertIsNotNone(re.search(
                     Base.placeholder[1].format(1), 'xxx %s xxx' % mark))
 
+    def test_cache_profile_has_no_credentials(self):
+        self.translator.name = 'Profile Engine'
+        self.translator.endpoint = (
+            'https://user:pass@example.com/v1?api_key=secret&version=2')
+        self.translator.set_source_lang('English')
+        self.translator.set_target_lang('Chinese')
+        self.translator.api_key = 'another-secret'
+        self.translator.headers = {'Authorization': 'Bearer header-secret'}
+
+        profile = self.translator.cache_profile()
+
+        self.assertEqual(
+            'https://example.com/v1?version=2', profile['endpoint'])
+        self.assertEqual('Profile Engine', profile['engine'])
+        self.assertEqual('English', profile['source_lang'])
+        self.assertEqual('Chinese', profile['target_lang'])
+        self.assertNotIn('secret', repr(profile))
+
     def test_get_api_key_no_need_api_key(self):
         self.translator.need_api_key = False
         self.assertIsNone(self.translator.get_api_key())
@@ -1401,6 +1419,19 @@ class TestCustom(unittest.TestCase):
 
         engine_data = json.loads(engine_data)
         CustomTranslate.set_engine_data(engine_data)
+
+    def test_cache_profile_excludes_request_headers(self):
+        translator = CustomTranslate()
+        translator.set_source_lang('English')
+        translator.set_target_lang('Chinese')
+        translator.request['headers']['Authorization'] = 'Bearer secret'
+
+        profile = translator.cache_profile()
+
+        self.assertEqual('POST', profile['method'])
+        self.assertEqual("response['text']", profile['response'])
+        self.assertNotIn('Authorization', repr(profile))
+        self.assertNotIn('secret', repr(profile))
 
     @patch(module_name + '.base.request')
     def test_translate(self, mock_request):
