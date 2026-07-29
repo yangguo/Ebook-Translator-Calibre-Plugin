@@ -55,6 +55,12 @@ def handle_translation(translation, paragraphs):
             _('Translation stopped after reaching the soft token limit.'))
 
 
+def import_legacy_cache(cache):
+    legacy_identity = cache.get_info('legacy_identity')
+    if cache.is_fresh() and legacy_identity:
+        cache.import_matching_translations(legacy_identity)
+
+
 def convert_book(
         input_path, output_path, translation, element_handler, cache,
         debug_info, encoding, notification) -> None:
@@ -77,6 +83,7 @@ def convert_book(
         elements.extend(get_page_elements(oeb.manifest.items))
         original_group = element_handler.prepare_original(elements)
         cache.save(original_group)
+        import_legacy_cache(cache)
 
         paragraphs = cache.all_paragraphs()
         handle_translation(translation, paragraphs)
@@ -104,6 +111,7 @@ def convert_srt(
     elements = get_srt_elements(input_path, encoding)
     original_group = element_handler.prepare_original(elements)
     cache.save(original_group)
+    import_legacy_cache(cache)
 
     paragraphs = cache.all_paragraphs()
     translation.set_progress(notification)
@@ -129,6 +137,7 @@ def convert_pgn(
     elements = get_pgn_elements(input_path, encoding)
     original_group = element_handler.prepare_original(elements)
     cache.save(original_group)
+    import_legacy_cache(cache)
 
     paragraphs = cache.all_paragraphs()
     translation.set_progress(notification)
@@ -225,6 +234,7 @@ def convert_item(
     cache.set_info('profile_sha256', identity.profile_sha256)
     cache.set_info('quality_pipeline_version', '1')
     cache.set_info('cache_identity_version', '1')
+    cache.set_info('legacy_identity', identity.legacy_value)
     cache.set_info('plugin_version', EbookTranslator.__version__)
     cache.set_info('calibre_version', __version__)
 

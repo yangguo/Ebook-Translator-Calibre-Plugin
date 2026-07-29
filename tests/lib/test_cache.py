@@ -217,6 +217,123 @@ class TestTranslationCacheRecovery(unittest.TestCase):
             reopened.close()
 
 
+class TestTranslationCacheQuality(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = TemporaryDirectory()
+        self.original_paths = (
+            TranslationCache.dir_path,
+            TranslationCache.cache_path,
+            TranslationCache.temp_path,
+        )
+        TranslationCache.dir_path = self.temp_dir.name
+        TranslationCache.cache_path = os.path.join(self.temp_dir.name, 'cache')
+        TranslationCache.temp_path = os.path.join(self.temp_dir.name, 'temp')
+
+    def tearDown(self):
+        (
+            TranslationCache.dir_path,
+            TranslationCache.cache_path,
+            TranslationCache.temp_path,
+        ) = self.original_paths
+        self.temp_dir.cleanup()
+
+    def test_opening_legacy_cache_adds_quality_schema_without_row_changes(self):
+        cache_path = os.path.join(TranslationCache.cache_path, 'legacy.db')
+        row = cache_row(1, 'legacy-md5', 'Existing translation')
+        create_cache_database(cache_path, [row], [('title', 'Legacy book')])
+
+        cache = TranslationCache('legacy')
+        try:
+            tables = {
+                item[0] for item in cache.connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+            version = cache.connection.execute('PRAGMA user_version').fetchone()[0]
+            rows, info = read_cache_database(cache_path)
+        finally:
+            cache.close()
+
+        self.assertIn('quality', tables)
+        self.assertEqual(1, version)
+        self.assertEqual([row], rows)
+        self.assertEqual([('title', 'Legacy book')], info)
+
+    def test_schema_version_without_quality_table_is_repaired(self):
+        cache_path = os.path.join(TranslationCache.cache_path, 'incomplete.db')
+        create_cache_database(cache_path)
+        connection = sqlite3.connect(cache_path)
+        try:
+            connection.execute('PRAGMA user_version=1')
+            connection.commit()
+        finally:
+            connection.close()
+
+        cache = TranslationCache('incomplete')
+        try:
+            tables = {
+                item[0] for item in cache.connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            cache.close()
+
+        self.assertIn('quality', tables)
+
+    def test_quality_round_trips_and_delete_removes_quality_record(self):
+        cache = TranslationCache('quality')
+        try:
+            cache.save([(
+                1, 'paragraph-md5', '<p>Hello</p>', 'Hello', False, None,
+                'chapter.xhtml')])
+            cache.set_quality(
+                1, ['url_mismatch'], {'url_mismatch': {'expected': 1}},
+                'needs_review')
+            paragraph = cache.paragraph(1)
+            self.assertEqual(['url_mismatch'], paragraph.quality_flags)
+            self.assertEqual('needs_review', paragraph.review_state)
+            cache.delete([1])
+            self.assertIsNone(cache.get_quality(1))
+        finally:
+            cache.close()
+
+    def test_matching_legacy_translation_is_imported_and_marked_for_review(self):
+        legacy_path = os.path.join(TranslationCache.cache_path, 'legacy.db')
+        legacy_row = cache_row(
+            1, 'shared-md5', 'Legacy translation', 'Legacy engine', 'Chinese')
+        create_cache_database(legacy_path, [legacy_row])
+        before = read_file_bytes(legacy_path)
+
+        cache = TranslationCache('current')
+        try:
+            cache.save([(
+                2, 'shared-md5', '<p>Original 1</p>', 'Original 1', False,
+                None, 'chapter.xhtml')])
+            self.assertEqual(1, cache.import_matching_translations('legacy'))
+            paragraph = cache.paragraph(2)
+            self.assertEqual('Legacy translation', paragraph.translation)
+            self.assertEqual('Legacy engine', paragraph.engine_name)
+            self.assertEqual('needs_review', paragraph.review_state)
+            self.assertIn('legacy_profile_unknown', paragraph.quality_flags)
+        finally:
+            cache.close()
+
+        self.assertEqual(before, read_file_bytes(legacy_path))
+
+    def test_legacy_translation_with_different_original_is_not_imported(self):
+        legacy_path = os.path.join(TranslationCache.cache_path, 'legacy.db')
+        legacy_row = list(cache_row(1, 'shared-md5', 'Legacy translation'))
+        legacy_row[3] = 'Different original'
+        create_cache_database(legacy_path, [tuple(legacy_row)])
+
+        cache = TranslationCache('current')
+        try:
+            cache.save([(
+                2, 'shared-md5', '<p>Original 1</p>', 'Original 1', False,
+                None, 'chapter.xhtml')])
+            self.assertEqual(0, cache.import_matching_translations('legacy'))
+            self.assertIsNone(cache.paragraph(2).translation)
+        finally:
+            cache.close()
+
+
 class TestCacheStorage(unittest.TestCase):
     def test_default_path_uses_calibre_cache_directory(self):
         with TemporaryDirectory() as calibre_cache_dir:

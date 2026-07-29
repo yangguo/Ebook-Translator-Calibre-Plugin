@@ -167,6 +167,7 @@ class PreparationWorker(QObject):
             # --------------------------
             self.progress_message.emit(_('Preparing user interface...'))
             cache.save(original_group)
+            cache.import_matching_translations(identity.legacy_value)
             self.progress.emit(100)
             d = time.time()
             self.progress_detail.emit('cache timing: %s' % (d - c))

@@ -6,6 +6,8 @@ import sqlite3
 import stat
 import os.path
 import tempfile
+import threading
+from dataclasses import dataclass
 from datetime import datetime
 from glob import glob
 from pathlib import Path
@@ -25,9 +27,17 @@ CACHE_COLUMNS = (
     'translation', 'engine_name', 'target_lang')
 INFO_COLUMNS = ('key', 'value')
 CACHE_MIGRATION_VERSION = 1
+CACHE_SCHEMA_VERSION = 1
 CACHE_DATABASE_VALID = 'valid'
 CACHE_DATABASE_INVALID = 'invalid'
 CACHE_DATABASE_ERROR = 'error'
+
+
+@dataclass(frozen=True)
+class QualityRecord:
+    flags: list
+    details: dict
+    review_state: str
 
 
 class Paragraph:
@@ -49,6 +59,9 @@ class Paragraph:
         self.is_cache = False
         self.error = None
         self.aligned = True
+        self.quality_flags = []
+        self.quality_details = {}
+        self.review_state = 'unreviewed'
 
     def get_attributes(self) -> dict:
         if self.attributes:
@@ -485,6 +498,7 @@ class TranslationCache:
         self.file_path = self._path(identity)
         cache_existed = os.path.exists(self.file_path)
         self.cache_only = False
+        self.lock = threading.RLock()
         self.connection = sqlite3.connect(
             self.file_path, check_same_thread=False)
         self.cursor = self.connection.cursor()
@@ -496,9 +510,36 @@ class TranslationCache:
             'target_lang DEFAULT NULL)')
         self.cursor.execute(
             'CREATE TABLE IF NOT EXISTS info(key UNIQUE, value)')
+        self.connection.commit()
+        self._ensure_quality_schema()
         paragraph_count = self.cursor.execute(
             'SELECT COUNT(*) FROM cache').fetchone()[0]
         self.fresh = not cache_existed or paragraph_count == 0
+
+    def _ensure_quality_schema(self):
+        with self.lock:
+            version = self.connection.execute(
+                'PRAGMA user_version').fetchone()[0]
+            has_quality_table = self.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='quality'").fetchone() is not None
+            if version >= CACHE_SCHEMA_VERSION and has_quality_table:
+                return
+            try:
+                self.connection.execute('BEGIN IMMEDIATE')
+                self.connection.execute(
+                    'CREATE TABLE IF NOT EXISTS quality('
+                    'paragraph_id UNIQUE NOT NULL, flags TEXT NOT NULL '
+                    "DEFAULT '[]', details TEXT NOT NULL DEFAULT '{}', "
+                    "review_state TEXT NOT NULL DEFAULT 'unreviewed', "
+                    'updated_at TEXT)')
+                if version < CACHE_SCHEMA_VERSION:
+                    self.connection.execute(
+                        'PRAGMA user_version=%s' % CACHE_SCHEMA_VERSION)
+                self.connection.commit()
+            except sqlite3.DatabaseError:
+                self.connection.rollback()
+                raise
 
     @classmethod
     def move(cls, dest):
@@ -597,6 +638,94 @@ class TranslationCache:
         resource = self.cursor.execute('SELECT * FROM cache WHERE NOT ignored')
         return resource.fetchall()
 
+    def get_quality(self, paragraph_id):
+        with self.lock:
+            row = self.cursor.execute(
+                'SELECT flags, details, review_state FROM quality '
+                'WHERE paragraph_id=?', (paragraph_id,)).fetchone()
+        if row is None:
+            return None
+        try:
+            flags = json.loads(row[0])
+            details = json.loads(row[1])
+            if not isinstance(flags, list) or not isinstance(details, dict):
+                raise ValueError('invalid quality JSON')
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return QualityRecord(
+                ['quality_data_invalid'], {}, 'needs_review')
+        return QualityRecord(flags, details, row[2])
+
+    def set_quality(self, paragraph_id, flags, details, review_state):
+        if not isinstance(flags, list) or not isinstance(details, dict):
+            raise ValueError('Quality flags and details must be JSON values.')
+        with self.lock:
+            self.cursor.execute(
+                'INSERT INTO quality('
+                'paragraph_id, flags, details, review_state, updated_at) '
+                'VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) '
+                'ON CONFLICT(paragraph_id) DO UPDATE SET '
+                'flags=excluded.flags, details=excluded.details, '
+                'review_state=excluded.review_state, '
+                'updated_at=excluded.updated_at',
+                (paragraph_id, json.dumps(flags, sort_keys=True),
+                 json.dumps(details, sort_keys=True), review_state))
+            self.connection.commit()
+
+    def _apply_quality(self, paragraph):
+        quality = self.get_quality(paragraph.id)
+        if quality is not None:
+            paragraph.quality_flags = quality.flags
+            paragraph.quality_details = quality.details
+            paragraph.review_state = quality.review_state
+        return paragraph
+
+    def import_matching_translations(self, legacy_identity):
+        legacy_path = os.path.join(self.cache_path, '%s.db' % legacy_identity)
+        if legacy_path == self.file_path or not _valid_cache_database(legacy_path):
+            return 0
+        source = None
+        try:
+            source = _read_only_cache_database(legacy_path)
+            rows = source.execute(
+                'SELECT md5, original, translation, engine_name, target_lang '
+                "FROM cache WHERE translation IS NOT NULL AND "
+                "TRIM(translation) != ''").fetchall()
+            imported = 0
+            with self.lock:
+                self.connection.execute('BEGIN IMMEDIATE')
+                for md5, original, translation, engine_name, target_lang in rows:
+                    match = self.cursor.execute(
+                        'SELECT id, translation FROM cache '
+                        'WHERE md5=? AND original=?',
+                        (md5, original)).fetchone()
+                    if match is None or (match[1] and str(match[1]).strip()):
+                        continue
+                    self.cursor.execute(
+                        'UPDATE cache SET translation=?, engine_name=?, '
+                        'target_lang=? WHERE id=?',
+                        (translation, engine_name, target_lang, match[0]))
+                    self.cursor.execute(
+                        'INSERT INTO quality('
+                        'paragraph_id, flags, details, review_state, '
+                        'updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) '
+                        'ON CONFLICT(paragraph_id) DO UPDATE SET '
+                        'flags=excluded.flags, details=excluded.details, '
+                        'review_state=excluded.review_state, '
+                        'updated_at=excluded.updated_at',
+                        (match[0], json.dumps(['legacy_profile_unknown']),
+                         json.dumps({'legacy_profile_unknown': True}),
+                         'needs_review'))
+                    imported += 1
+                self.connection.commit()
+            return imported
+        except (OSError, sqlite3.DatabaseError):
+            with self.lock:
+                self.connection.rollback()
+            return 0
+        finally:
+            if source is not None:
+                source.close()
+
     def get(self, ids):
         placeholders = ', '.join(['?'] * len(ids))
         resource = self.cursor.execute(
@@ -635,9 +764,13 @@ class TranslationCache:
 
     def delete(self, ids):
         placeholders = ', '.join(['?'] * len(ids))
-        self.cursor.execute(
-            'DELETE FROM cache WHERE id IN (%s)' % placeholders, tuple(ids))
-        self.connection.commit()
+        with self.lock:
+            self.cursor.execute(
+                'DELETE FROM quality WHERE paragraph_id IN (%s)' % placeholders,
+                tuple(ids))
+            self.cursor.execute(
+                'DELETE FROM cache WHERE id IN (%s)' % placeholders, tuple(ids))
+            self.connection.commit()
 
     def close(self):
         self.cursor.close()
@@ -654,15 +787,15 @@ class TranslationCache:
             self.destroy()
 
     def paragraph(self, id=None):
-        return Paragraph(*self.first(id=id))
+        return self._apply_quality(Paragraph(*self.first(id=id)))
 
     def get_paragraphs(self, ids):
-        return [Paragraph(*item) for item in self.get(ids)]
+        return [self._apply_quality(Paragraph(*item)) for item in self.get(ids)]
 
     def all_paragraphs(self):
         paragraphs = []
         for item in self.all():
-            paragraph = Paragraph(*item)
+            paragraph = self._apply_quality(Paragraph(*item))
             if self.cache_only and not paragraph.translation:
                 continue
             paragraphs.append(paragraph)
