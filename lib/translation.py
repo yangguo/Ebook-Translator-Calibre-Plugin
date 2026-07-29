@@ -400,6 +400,31 @@ class Translation:
                 message = _('Translation (Cached): {}')
             self.log(message.format(paragraph.translation.strip()))
 
+    def quality_summary(self, paragraphs):
+        summary = {
+            'clean': 0, 'warning': 0, 'blocking': 0,
+            'repaired': 0, 'legacy_imported': 0}
+        blocking_codes = {
+            'empty_output', 'placeholder_mismatch', 'segment_mismatch'}
+        for paragraph in paragraphs:
+            raw_flags = getattr(paragraph, 'quality_flags', [])
+            flags = set(raw_flags) if isinstance(
+                raw_flags, (list, tuple, set)) else set()
+            if not flags:
+                summary['clean'] += 1
+            elif flags & blocking_codes:
+                summary['blocking'] += 1
+            else:
+                summary['warning'] += 1
+            details = getattr(paragraph, 'quality_details', {})
+            if not isinstance(details, dict):
+                details = {}
+            if details.get('repaired'):
+                summary['repaired'] += 1
+            if 'legacy_profile_unknown' in flags:
+                summary['legacy_imported'] += 1
+        return summary
+
     def handle(self, paragraphs=[]):
         start_time = time.time()
         char_count = 0
@@ -429,6 +454,11 @@ class Translation:
         handler.handle()
 
         self.log(sep())
+        summary = self.quality_summary(paragraphs)
+        self.log(_(
+            'Translation quality: clean {clean}, warning {warning}, '
+            'blocking {blocking}, repaired {repaired}, legacy imported '
+            '{legacy_imported}').format(**summary))
         usage = self.token_usage
         if self.token_tracking:
             approximation = ' ≈' if usage['estimated'] else ''

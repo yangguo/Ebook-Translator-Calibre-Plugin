@@ -417,6 +417,22 @@ class TestTranslation(unittest.TestCase):
         self.assertEqual([], paragraph.quality_flags)
         self.assertTrue(paragraph.quality_details['repaired'])
 
+    def test_quality_summary_counts_review_and_repaired_outcomes(self):
+        paragraphs = [
+            SimpleNamespace(quality_flags=[], quality_details={}),
+            SimpleNamespace(quality_flags=['url_mismatch'], quality_details={}),
+            SimpleNamespace(quality_flags=['segment_mismatch'],
+                            quality_details={'repaired': True}),
+            SimpleNamespace(quality_flags=['legacy_profile_unknown'],
+                            quality_details={}),
+        ]
+
+        summary = self.translation.quality_summary(paragraphs)
+
+        self.assertEqual({
+            'clean': 1, 'warning': 2, 'blocking': 1,
+            'repaired': 1, 'legacy_imported': 1}, summary)
+
     @patch(f'{module_name}.get_config')
     def test_factory_applies_engine_token_limit(self, mock_get_config):
         mock_get_config.return_value = {
