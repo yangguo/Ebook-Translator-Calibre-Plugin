@@ -1,4 +1,3 @@
-import re
 import time
 import json
 from types import GeneratorType
@@ -16,43 +15,10 @@ from .config import get_config
 from .exception import TranslationFailed, TranslationCanceled
 from .handler import Handler
 from .token_usage import TokenCounter, TokenUsage, token_estimate
+from .glossary import Glossary
 
 
 load_translations()  # type: ignore
-
-
-class Glossary:
-    def __init__(self, placeholder):
-        self.placeholder = placeholder
-        self.glossary = []
-
-    def load_from_file(self, path):
-        content = None
-        try:
-            with open(path, 'r', newline=None) as f:
-                content = f.read().strip()
-        except Exception:
-            pass
-        if not content:
-            return
-        groups = re.split(r'\n{2,}', content.strip(u'\ufeff'))
-        for group in filter(trim, groups):
-            group = group.split('\n')
-            self.glossary.append(
-                (group[0], group[0] if len(group) < 2 else group[1]))
-
-    def replace(self, content):
-        for wid, words in enumerate(self.glossary):
-            replacement = self.placeholder[0].format(format(wid, '06'))
-            content = content.replace(words[0], replacement)
-        return content
-
-    def restore(self, content):
-        for wid, words in enumerate(self.glossary):
-            pattern = self.placeholder[1].format(format(wid, '06'))
-            # Eliminate the impact of backslashes on substitution.
-            content = re.sub(pattern, lambda _: words[1], content)
-        return content
 
 
 class ProgressBar:

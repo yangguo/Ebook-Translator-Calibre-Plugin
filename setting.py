@@ -17,8 +17,10 @@ from .lib.config import get_config
 from .lib.utils import (
     log, css, is_proxy_available, traceback_error, socks_proxy)
 from .lib.translation import get_engine_class, get_translator
+from .lib.glossary import Glossary, GlossaryError
 from .engines import (
     builtin_engines, GeminiTranslate, ChatgptTranslate, AzureChatgptTranslate)
+from .engines.base import Base
 from .engines.genai import GenAI
 from .engines.custom import CustomTranslate
 from .components import (
@@ -1200,7 +1202,8 @@ class TranslationSetting(QDialog):
         self.glossary_path.setText(self.config.get('glossary_path'))
 
         def choose_glossary_file():
-            path = QFileDialog.getOpenFileName(filter="Text files (*.txt)")
+            path = QFileDialog.getOpenFileName(
+                filter="Glossary files (*.txt *.tsv)")
             self.glossary_path.setText(path[0])
         glossary_choose.clicked.connect(choose_glossary_file)
 
@@ -1544,6 +1547,11 @@ class TranslationSetting(QDialog):
                 self.alert.pop(
                     _('The specified glossary file does not exist.'),
                     'warning')
+                return False
+            try:
+                Glossary(Base.placeholder).load(glossary_path)
+            except GlossaryError as error:
+                self.alert.pop(str(error), 'warning')
                 return False
             self.config.update(glossary_path=glossary_path)
 
