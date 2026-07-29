@@ -7,6 +7,7 @@ from calibre.utils.localization import _  # type: ignore
 from ..engines import builtin_engines
 from ..engines import GoogleFreeTranslateNew
 from ..engines.base import Base
+from ..engines.base import PromptContext
 from ..engines.custom import CustomTranslate
 
 from .utils import log, sep, trim, dummy, traceback_error
@@ -16,6 +17,8 @@ from .exception import TranslationFailed, TranslationCanceled
 from .handler import Handler
 from .token_usage import TokenCounter, TokenUsage, token_estimate
 from .glossary import Glossary
+from .quality import QualityReport, TranslationQualityValidator
+from .repair import RepairPolicy, StructuralRepairer
 
 
 load_translations()  # type: ignore
@@ -41,7 +44,8 @@ class ProgressBar:
 
 class Translation:
     def __init__(self, translator, glossary, fallback_translator=None,
-                 refusal_keywords=None, token_limit=0):
+                 refusal_keywords=None, token_limit=0, repair_enabled=True,
+                 repair_attempts=2):
         self.translator = translator
         self.glossary = glossary
         self.fallback_translator = fallback_translator
@@ -69,6 +73,10 @@ class Translation:
             for engine in token_engines)
         self.token_counter = TokenCounter(
             token_limit if self.token_tracking else 0)
+        self.quality_validator = TranslationQualityValidator()
+        self.repair_enabled = repair_enabled
+        self.repairer = StructuralRepairer(
+            self.quality_validator, RepairPolicy(repair_attempts))
 
     @property
     def token_limit(self):
@@ -139,11 +147,16 @@ class Translation:
         content = translation.casefold()
         return any(keyword in content for keyword in self.refusal_keywords)
 
-    def _translate_with(self, translator, text, check_refusal=True):
+    def _translate_with(self, translator, text, check_refusal=True,
+                        context=None):
         translation = ''
         usage_recorded = False
         try:
-            result = translator.translate(text)
+            if context is not None and \
+                    getattr(translator, 'supports_prompt_context', False) is True:
+                result = translator.translate_with_context(text, context)
+            else:
+                result = translator.translate(text)
             if isinstance(result, GeneratorType):
                 chunks = []
                 try:
@@ -171,11 +184,16 @@ class Translation:
                 self.record_token_usage(translator, text, translation)
             raise
 
-    def _translate_once(self, text):
+    def _translate_once(self, text, context=None):
         if self.fallback_translator is None:
             translation = ''
             try:
-                translation = self.translator.translate(text)
+                if context is not None and getattr(
+                        self.translator, 'supports_prompt_context', False) is True:
+                    translation = self.translator.translate_with_context(
+                        text, context)
+                else:
+                    translation = self.translator.translate(text)
                 if isinstance(translation, GeneratorType):
                     translation = self._track_stream_usage(
                         translation, self.translator, text)
@@ -190,7 +208,8 @@ class Translation:
                 raise
 
         try:
-            return self._translate_with(self.translator, text), self.translator
+            return self._translate_with(
+                self.translator, text, context=context), self.translator
         except TranslationCanceled:
             raise
         except Exception as primary_error:
@@ -198,7 +217,8 @@ class Translation:
                 raise TranslationCanceled(_('Translation canceled.'))
             try:
                 translation = self._translate_with(
-                    self.fallback_translator, text, check_refusal=False)
+                    self.fallback_translator, text, check_refusal=False,
+                    context=context)
                 return translation, self.fallback_translator
             except TranslationCanceled:
                 raise
@@ -207,7 +227,7 @@ class Translation:
                     'Primary engine: {}\nFallback engine: {}'.format(
                         primary_error, fallback_error))
 
-    def _translate_text(self, row, text, retry=0, interval=0):
+    def _translate_text(self, row, text, retry=0, interval=0, context=None):
         """Translation engine service error code documentation:
         * https://cloud.google.com/apis/design/errors
         * https://www.deepl.com/docs-api/api-access/error-handling/
@@ -218,7 +238,7 @@ class Translation:
         if self.cancel_request() or self.token_usage['reached']:
             raise TranslationCanceled(_('Translation canceled.'))
         try:
-            translation, translator = self._translate_once(text)
+            translation, translator = self._translate_once(text, context)
             self.abort_count = 0
             return translation, translator
         except TranslationCanceled:
@@ -246,7 +266,7 @@ class Translation:
             if self.translator.match_error(str(e)):
                 raise TranslationCanceled(_('Translation canceled.'))
             time.sleep(interval)
-            return self._translate_text(row, text, retry, interval)
+            return self._translate_text(row, text, retry, interval, context)
 
     def translate_text(self, row, text, retry=0, interval=0):
         translation, _ = self._translate_text(row, text, retry, interval)
@@ -272,8 +292,17 @@ class Translation:
             return
         self.streaming('')
         self.streaming(_('Translating...'))
-        text = self.glossary.replace(paragraph.original)
-        translation, translator = self._translate_text(paragraph.row, text)
+        glossary_match = None
+        if isinstance(self.glossary, Glossary):
+            glossary_match = self.glossary.prepare(paragraph.original)
+            text = glossary_match.content
+            suffix = glossary_match.prompt_suffix()
+            context = PromptContext(system_suffix=suffix) if suffix else None
+        else:
+            text = self.glossary.replace(paragraph.original)
+            context = None
+        translation, translator = self._translate_text(
+            paragraph.row, text, context=context)
         # Process streaming text
         if isinstance(translation, GeneratorType):
             if self.total == 1:
@@ -290,11 +319,62 @@ class Translation:
             else:
                 temp = ''.join([char for char in translation])
             translation = temp
-        translation = self.glossary.restore(translation)
+        if not isinstance(text, str) or not isinstance(translation, str):
+            # Paragraph data is always text in production. This defensive
+            # fallback keeps third-party callers with non-text placeholders
+            # from crashing before they can supply a real paragraph.
+            if glossary_match is not None:
+                translation = self.glossary.restore(translation, glossary_match)
+            else:
+                translation = self.glossary.restore(translation)
+            paragraph.translation = translation.strip() \
+                if isinstance(translation, str) else translation
+            paragraph.quality_flags = []
+            paragraph.quality_details = {}
+            paragraph.review_state = 'unreviewed'
+            paragraph.engine_name = translator.name
+            paragraph.target_lang = translator.get_target_lang()
+            paragraph.is_cache = False
+            return
+        merge_enabled = getattr(translator, 'merge_enabled', False) is True
+        placeholder = getattr(translator, 'placeholder', Base.placeholder)
+        if not isinstance(placeholder, tuple) or len(placeholder) < 2:
+            placeholder = Base.placeholder
+        structural = self.quality_validator.validate_structural(
+            text, translation,
+            translator.separator if merge_enabled else None, placeholder[1])
+        repair_details = {'repair_attempts': []}
+        repaired = False
+        if structural.blocking and self.repair_enabled and getattr(
+                translator, 'supports_prompt_context', False) is True:
+            repair = self.repairer.repair(
+                text, translation, structural,
+                lambda content, repair_context: self._translate_with(
+                    translator, content, check_refusal=False,
+                    context=repair_context),
+                separator=translator.separator if merge_enabled else None,
+                placeholder_pattern=placeholder[1],
+                cancelled=self.cancel_request,
+                token_reached=lambda: self.token_usage['reached'])
+            translation = repair.translation
+            structural = repair.report
+            repair_details = repair.details
+            repaired = repair.repaired
+        if glossary_match is not None:
+            translation = self.glossary.restore(translation, glossary_match)
+        else:
+            translation = self.glossary.restore(translation)
         paragraph.translation = translation.strip()
-        # Apply aligment checking and processing.
-        if translator.merge_enabled:
-            paragraph.do_aligment(translator.separator)
+        final = self.quality_validator.validate_final(
+            paragraph.original, paragraph.translation) \
+            if isinstance(paragraph.original, str) else QualityReport()
+        quality = QualityReport(structural.findings + final.findings)
+        flags, details, state = quality.to_record()
+        details.update(repair_details)
+        details['repaired'] = repaired
+        paragraph.quality_flags = flags
+        paragraph.quality_details = details
+        paragraph.review_state = state
         paragraph.engine_name = translator.name
         paragraph.target_lang = translator.get_target_lang()
         paragraph.is_cache = False
@@ -466,10 +546,17 @@ def get_translation(translator, log=None):
     if config.get('glossary_enabled'):
         glossary.load_from_file(config.get('glossary_path'))
     fallback_translator = get_fallback_translator(translator, config)
+    repair_enabled = config.get('structural_repair_enabled')
+    if repair_enabled is None:
+        repair_enabled = True
+    repair_attempts = config.get('structural_repair_attempts')
+    if repair_attempts is None:
+        repair_attempts = 2
     translation = Translation(
         translator, glossary, fallback_translator,
         config.get('fallback_refusal_keywords') or [],
-        effective_token_limit(translator, fallback_translator))
+        effective_token_limit(translator, fallback_translator),
+        repair_enabled, repair_attempts)
     if config.get('log_translation'):
         translation.set_logging(log)
     return translation

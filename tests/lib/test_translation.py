@@ -10,6 +10,7 @@ from ...lib.translation import (
     get_engine_class, get_translation)
 from ...lib.utils import uid
 from ...lib.exception import TranslationCanceled, TranslationFailed
+from ...lib.cache import Paragraph
 from ...engines.base import Base
 from ...engines.anthropic import ClaudeTranslate
 from ...engines.deepl import DeeplTranslate
@@ -376,6 +377,45 @@ class TestTranslation(unittest.TestCase):
         self.assertEqual('备用结果', self.paragraph.translation)
         self.assertEqual('Fallback', self.paragraph.engine_name)
         self.assertEqual('zh', self.paragraph.target_lang)
+
+    def test_paragraph_uses_contextual_terms_and_records_quality(self):
+        engine = Mock(free=True, supports_prompt_context=True)
+        engine.merge_enabled = False
+        engine.name = 'Context Engine'
+        engine.get_target_lang.return_value = 'zh'
+        engine.translate_with_context.return_value = '翻译 API'
+        glossary = Glossary(Base.placeholder)
+        glossary.load_terms([('API', '接口', 'preferred', [], '')])
+        paragraph = Paragraph('id', 'hash', '', 'API', translation='')
+        translation = Translation(engine, glossary)
+
+        translation.translate_paragraph(paragraph)
+
+        engine.translate_with_context.assert_called_once()
+        self.assertEqual('翻译 API', paragraph.translation)
+        self.assertEqual([], paragraph.quality_flags)
+        self.assertEqual('clean', paragraph.review_state)
+
+    def test_paragraph_repairs_structural_failure_before_restore(self):
+        engine = Mock(free=True, supports_prompt_context=True)
+        engine.merge_enabled = True
+        engine.separator = '\n\n'
+        engine.name = 'Context Engine'
+        engine.get_target_lang.return_value = 'zh'
+        engine.translate.return_value = '{{id_000000}}'
+        engine.translate_with_context.return_value = (
+            '[[[TRANSLATION]]]\n{{id_000000}}\n\n第二段\n[[[/TRANSLATION]]]')
+        glossary = Glossary(Base.placeholder)
+        glossary.load_terms([('Acme', '艾克米', 'exact', [], '')])
+        paragraph = Paragraph('id', 'hash', '', 'Acme\n\nsecond',
+                              translation='')
+        translation = Translation(engine, glossary)
+
+        translation.translate_paragraph(paragraph)
+
+        self.assertEqual('艾克米\n\n第二段', paragraph.translation)
+        self.assertEqual([], paragraph.quality_flags)
+        self.assertTrue(paragraph.quality_details['repaired'])
 
     @patch(f'{module_name}.get_config')
     def test_factory_applies_engine_token_limit(self, mock_get_config):
@@ -763,7 +803,7 @@ class TestTranslation(unittest.TestCase):
 
         self.translation.translate_paragraph(self.paragraph)
 
-        self.paragraph.do_aligment.assert_called_once_with('\n\n')
+        self.paragraph.do_aligment.assert_not_called()
 
 
 class TestGetTranslation(unittest.TestCase):

@@ -802,10 +802,30 @@ class TranslationCache:
         return paragraphs
 
     def update_paragraph(self, paragraph):
-        self.update(
-            paragraph.id, translation=paragraph.translation,
-            engine_name=paragraph.engine_name,
-            target_lang=paragraph.target_lang)
+        with self.lock:
+            try:
+                self.connection.execute('BEGIN IMMEDIATE')
+                self.cursor.execute(
+                    'UPDATE cache SET translation=?, engine_name=?, '
+                    'target_lang=? WHERE id=?',
+                    (paragraph.translation, paragraph.engine_name,
+                     paragraph.target_lang, paragraph.id))
+                self.cursor.execute(
+                    'INSERT INTO quality('
+                    'paragraph_id, flags, details, review_state, updated_at) '
+                    'VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) '
+                    'ON CONFLICT(paragraph_id) DO UPDATE SET '
+                    'flags=excluded.flags, details=excluded.details, '
+                    'review_state=excluded.review_state, '
+                    'updated_at=excluded.updated_at',
+                    (paragraph.id,
+                     json.dumps(paragraph.quality_flags, sort_keys=True),
+                     json.dumps(paragraph.quality_details, sort_keys=True),
+                     paragraph.review_state))
+                self.connection.commit()
+            except sqlite3.DatabaseError:
+                self.connection.rollback()
+                raise
 
     def delete_paragraphs(self, paragraphs):
         self.delete([paragraph.id for paragraph in paragraphs])

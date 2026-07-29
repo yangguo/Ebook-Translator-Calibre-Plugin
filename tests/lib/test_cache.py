@@ -294,6 +294,29 @@ class TestTranslationCacheQuality(unittest.TestCase):
         finally:
             cache.close()
 
+    def test_update_paragraph_commits_translation_and_quality_together(self):
+        cache = TranslationCache('atomic-quality')
+        try:
+            cache.save([(
+                1, 'paragraph-md5', '<p>Hello</p>', 'Hello', False, None,
+                'chapter.xhtml')])
+            paragraph = cache.paragraph(1)
+            paragraph.translation = '你好'
+            paragraph.engine_name = 'Test engine'
+            paragraph.target_lang = 'Chinese'
+            paragraph.quality_flags = ['unchanged_output']
+            paragraph.quality_details = {'repaired': False}
+            paragraph.review_state = 'needs_review'
+
+            cache.update_paragraph(paragraph)
+            restored = cache.paragraph(1)
+
+            self.assertEqual('你好', restored.translation)
+            self.assertEqual(['unchanged_output'], restored.quality_flags)
+            self.assertEqual('needs_review', restored.review_state)
+        finally:
+            cache.close()
+
     def test_matching_legacy_translation_is_imported_and_marked_for_review(self):
         legacy_path = os.path.join(TranslationCache.cache_path, 'legacy.db')
         legacy_row = cache_row(
