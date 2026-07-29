@@ -1,3 +1,12 @@
+## v2.6.0
+
+- Added secret-free cache fingerprints and non-destructive, read-only legacy-cache import.
+- Added deterministic translation-quality checks and the Advanced-mode Needs Review queue.
+- Added conservative structural repair: accepted only when all blocking findings disappear; repair can use additional tokens.
+- Added exact, inflectable, and preferred glossary modes with TSV support.
+
+---
+
 ## v2.5.1
 
 Fixed automatic GenAI model discovery for OpenAI-compatible custom endpoints.
