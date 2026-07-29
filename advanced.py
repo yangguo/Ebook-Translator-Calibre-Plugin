@@ -19,6 +19,7 @@ from .lib.cache import Paragraph, get_cache
 from .lib.translation import (
     build_translation_cache_identity, get_engine_class, get_translator,
     get_translation)
+from .lib.quality import TranslationQualityValidator
 from .lib.element import get_element_handler
 from .lib.conversion import extract_item, extra_formats
 from .engines.openai import ChatgptTranslate, ChatgptBatchTranslate
@@ -613,6 +614,7 @@ class AdvancedTranslation(QDialog):
         if self.merge_enabled:
             categories.addItem(_('Non-aligned'), 'non_aligned')
         categories.addItem(_('Translated'), 'translated')
+        categories.addItem(_('Needs Review'), 'needs_review')
         categories.addItem(_('Untranslated'), 'untranslated')
 
         content_types = QComboBox()
@@ -640,6 +642,10 @@ class AdvancedTranslation(QDialog):
             elif category == 'untranslated':
                 self.table.hide_by_paragraphs(
                     self.table.translated_paragraphs())
+            elif category == 'needs_review':
+                self.table.hide_by_paragraphs([
+                    paragraph for paragraph in self.table.paragraphs
+                    if paragraph not in self.table.needs_review_paragraphs()])
 
         def filter_by_category(index):
             reset_button.setVisible(index != 0)
@@ -980,6 +986,14 @@ class AdvancedTranslation(QDialog):
                     'you sure you want to output without checking alignment?')
                 if self.alert.ask(message) != 'yes':
                     return
+            summary = get_translation(self.current_engine).quality_summary(
+                self.table.paragraphs)
+            if summary['warning'] or summary['blocking']:
+                message = _(
+                    'There are {warning} warning and {blocking} blocking '
+                    'translation quality findings. Output anyway?').format(**summary)
+                if self.alert.ask(message) != 'yes':
+                    return
             self.worker.translate_ebook(self.ebook, cache_only=True)
             self.done(1)
         output_button.clicked.connect(output_ebook)
@@ -1225,6 +1239,12 @@ class AdvancedTranslation(QDialog):
                 paragraph.translation = translation
                 paragraph.engine_name = self.current_engine.name
                 paragraph.target_lang = self.ebook.target_lang
+                report = TranslationQualityValidator().validate_final(
+                    paragraph.original, translation)
+                flags, details, state = report.to_record()
+                paragraph.quality_flags = flags
+                paragraph.quality_details = details
+                paragraph.review_state = state
                 self.table.row.emit(paragraph.row)
                 if self.cache is not None:
                     self.cache.update_paragraph(paragraph)

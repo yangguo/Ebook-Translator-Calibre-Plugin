@@ -31,9 +31,10 @@ class AdvancedTranslationTable(QTableWidget):
 
     def layout(self):
         self.setRowCount(len(self.paragraphs))
-        self.setColumnCount(4)
+        self.setColumnCount(5)
         self.setHorizontalHeaderLabels(
-            [_('Original'), _('Engine'), _('Language'), _('Status')])
+            [_('Original'), _('Engine'), _('Language'), _('Status'),
+             _('Quality')])
         self.verticalHeader().setMinimumWidth(28)
         self.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -60,10 +61,13 @@ class AdvancedTranslationTable(QTableWidget):
             traget_lang.setTextAlignment(Qt.AlignCenter)
             status = QTableWidgetItem()
             status.setTextAlignment(Qt.AlignCenter)
+            quality = QTableWidgetItem()
+            quality.setTextAlignment(Qt.AlignCenter)
             self.setItem(row, 0, original)
             self.setItem(row, 1, engine_name)
             self.setItem(row, 2, traget_lang)
             self.setItem(row, 3, status)
+            self.setItem(row, 4, quality)
 
             self.track_row_data(row)
 
@@ -75,7 +79,7 @@ class AdvancedTranslationTable(QTableWidget):
         original = paragraph.original.replace('\n', ' ')
         engine_name = paragraph.engine_name
         target_lang = paragraph.target_lang
-        items = [original, '--', '--', _('Untranslated')]
+        items = [original, '--', '--', _('Untranslated'), '--']
         if paragraph.translation:
             before_aligned = paragraph.aligned
             if self.parent.merge_enabled:
@@ -85,13 +89,32 @@ class AdvancedTranslationTable(QTableWidget):
                 self.non_aligned_count += 1
             elif not before_aligned and paragraph.aligned:
                 self.non_aligned_count -= 1
-            items = [original, engine_name, target_lang, _('Translated')]
+            items = [original, engine_name, target_lang, _('Translated'),
+                     self.quality_summary(paragraph)]
         else:
             self.check_translation_error(paragraph)
         for column, text in enumerate(items):
             item = self.item(row, column)
             item.setText(text)
             item.setToolTip(text)
+        self.apply_row_quality_color(paragraph)
+
+    def quality_summary(self, paragraph):
+        flags = getattr(paragraph, 'quality_flags', []) or []
+        if not flags:
+            return _('Clean') if paragraph.translation else '--'
+        return ', '.join(flags)
+
+    def apply_row_quality_color(self, paragraph):
+        flags = set(getattr(paragraph, 'quality_flags', []) or [])
+        if not paragraph.translation or not flags:
+            return
+        blocking = {'empty_output', 'placeholder_mismatch', 'segment_mismatch'}
+        color = QColor(255, 0, 0, 100) if flags & blocking else \
+            QColor(255, 165, 0, 100)
+        for column in range(self.columnCount()):
+            self.item(paragraph.row, column).setBackground(QBrush(color))
+        self.item(paragraph.row, 4).setToolTip(', '.join(flags))
 
     def _is_light_theme(self):
         return self.palette().color(QPalette.Window).lightness() > 127
@@ -202,6 +225,10 @@ class AdvancedTranslationTable(QTableWidget):
     def translated_paragraphs(self):
         return [p for p in self.paragraphs if p.translation]
 
+    def needs_review_paragraphs(self):
+        return [p for p in self.paragraphs
+                if getattr(p, 'review_state', '') == 'needs_review']
+
     def get_selected_rows(self):
         rows = []
         for item_range in self.selectedRanges():
@@ -276,7 +303,7 @@ class AdvancedTranslationTable(QTableWidget):
                 rows.append(paragraph.row)
         for bottom, top in group(rows):
             self.setRangeSelected(
-                QTableWidgetSelectionRange(bottom, 0, top, 3), True)
+                QTableWidgetSelectionRange(bottom, 0, top, 4), True)
 
     def select_by_page(self, page):
         rows = []
@@ -286,4 +313,4 @@ class AdvancedTranslationTable(QTableWidget):
                 rows.append(paragraph.row)
         for bottom, top in group(rows):
             self.setRangeSelected(
-                QTableWidgetSelectionRange(bottom, 0, top, 3), True)
+                QTableWidgetSelectionRange(bottom, 0, top, 4), True)

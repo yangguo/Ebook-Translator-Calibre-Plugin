@@ -9,6 +9,7 @@ class StatusColor:
     _color_meanings = {
         'green': _('Translated'),
         'yellow': _('Non-aligned'),
+        'orange': _('Needs review'),
         'gray': _('Untranslated'),
         'red': _('Failed translation'),
         'transparent': _('Not selected'),
