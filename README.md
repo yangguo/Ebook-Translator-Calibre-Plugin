@@ -18,6 +18,17 @@ __English__ · [简体中文](README.zh-CN.md)
 
 A Calibre plugin to translate ebook into a specified language.
 
+## Translation quality (v2.6)
+
+The plugin checks empty output, placeholders, segment count, URLs, numbers,
+unchanged output, unusual length, and repeated output. Blocking findings enter
+**Needs Review**; warnings allow output after confirmation. Structural repair is
+optional, may use up to two extra model calls, and is accepted only when it
+removes every blocking finding. TSV glossaries use `source`, `target`, `mode`,
+`variants_json`, and `category`; `exact` protects text, while `inflectable` and
+`preferred` provide guidance to context-capable engines. Cache identities are
+fingerprinted; matching legacy caches are read-only imports marked for review.
+
 __Plugin Homepage__: [https://translator.bookfere.com](https://translator.bookfere.com)
 
 ![Translation illustration](images/sample-en.png)

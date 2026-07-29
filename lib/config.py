@@ -45,6 +45,8 @@ defaults: dict[str, Any] = {
     'custom_engines': {},
     'glossary_enabled': False,
     'glossary_path': None,
+    'structural_repair_enabled': True,
+    'structural_repair_attempts': 2,
     'merge_enabled': False,
     'merge_length': 1800,
     'ebook_metadata': {},

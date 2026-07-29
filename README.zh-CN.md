@@ -8,6 +8,10 @@
 
 一个可以将电子书翻译成指定语言（原文译文对照）的 Calibre 插件。
 
+## 翻译质量（v2.6）
+
+插件会检查空输出、占位符、分段、URL、数字、未变化输出、异常长度和重复内容。阻断问题会进入“需要复核”；警告在确认后仍可输出。结构修复可选，最多额外调用两次模型，且仅在消除全部阻断问题后采用。TSV 术语表使用 `source`、`target`、`mode`、`variants_json`、`category`；`exact` 保护原词，`inflectable` 和 `preferred` 为支持上下文的引擎提供提示。缓存身份使用指纹；匹配的旧缓存只读导入并标为待复核。
+
 __插件主页__：[https://translator.bookfere.com](https://translator.bookfere.com)
 
 ![Translation illustration](images/sample-sc.png)

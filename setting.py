@@ -1207,6 +1207,28 @@ class TranslationSetting(QDialog):
             self.glossary_path.setText(path[0])
         glossary_choose.clicked.connect(choose_glossary_file)
 
+        repair_group = QGroupBox(_('Structural repair'))
+        repair_layout = QHBoxLayout(repair_group)
+        self.structural_repair_enabled = QCheckBox(_('Enable'))
+        self.structural_repair_attempts = QSpinBox()
+        self.structural_repair_attempts.setRange(1, 2)
+        self.structural_repair_attempts.setToolTip(_(
+            'A structurally invalid response can make up to two extra model '
+            'requests and consume additional tokens.'))
+        self.structural_repair_enabled.setChecked(
+            self.config.get('structural_repair_enabled'))
+        self.structural_repair_attempts.setValue(
+            self.config.get('structural_repair_attempts') or 2)
+        self.structural_repair_enabled.toggled.connect(
+            self.structural_repair_attempts.setEnabled)
+        self.structural_repair_attempts.setEnabled(
+            self.structural_repair_enabled.isChecked())
+        repair_layout.addWidget(self.structural_repair_enabled)
+        repair_layout.addWidget(QLabel(_('Attempts')))
+        repair_layout.addWidget(self.structural_repair_attempts)
+        repair_layout.addStretch(1)
+        layout.addWidget(repair_group)
+
         # Priority element
         priority_group = QGroupBox(_('Priority Element'))
         priority_layout = QVBoxLayout(priority_group)
@@ -1554,6 +1576,9 @@ class TranslationSetting(QDialog):
                 self.alert.pop(str(error), 'warning')
                 return False
             self.config.update(glossary_path=glossary_path)
+        self.config.update(
+            structural_repair_enabled=self.structural_repair_enabled.isChecked(),
+            structural_repair_attempts=self.structural_repair_attempts.value())
 
         # Priority rules
         rule_content = self.priority_rules.toPlainText()
