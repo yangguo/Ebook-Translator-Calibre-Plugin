@@ -21,6 +21,7 @@ from ...engines.anthropic import ClaudeTranslate
 from ...engines.google import GeminiTranslate
 from ...engines.base import PromptContext
 from ...lib.exception import UnsupportedPromptContext
+from ...lib.exception import TranslationContentFiltered
 from ...engines.custom import (
     create_engine_template, load_engine_data, CustomTranslate)
 
@@ -1338,6 +1339,16 @@ class TestPromptContext(unittest.TestCase):
         translator = Base()
         with self.assertRaises(UnsupportedPromptContext):
             translator.translate_with_context('Hello', PromptContext('Suffix'))
+
+
+class TestOpenAIContentFilter(unittest.TestCase):
+    def test_content_filter_finish_reason_is_explicit(self):
+        ChatgptTranslate.set_config({'api_keys': ['a'], 'stream': False})
+        translator = ChatgptTranslate()
+        with self.assertRaises(TranslationContentFiltered):
+            translator.get_result(json.dumps({
+                'choices': [{'finish_reason': 'content_filter',
+                             'message': {'content': ''}}]}))
 
 
 class TestFunction(unittest.TestCase):

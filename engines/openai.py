@@ -10,7 +10,7 @@ from calibre.utils.localization import _  # type: ignore
 
 from .. import EbookTranslator
 from ..lib.utils import request
-from ..lib.exception import UnsupportedModel
+from ..lib.exception import UnsupportedModel, TranslationContentFiltered
 
 from .genai import GenAI
 from .base import PromptContext
@@ -122,6 +122,9 @@ class ChatgptTranslate(GenAI):
             # Handle different response schemas
             if 'choices' in data and len(data['choices']) > 0:
                 choice = data['choices'][0]
+                if choice.get('finish_reason') == 'content_filter':
+                    raise TranslationContentFiltered(
+                        'The provider content filter blocked this translation.')
                 # Standard chat/completions format
                 if 'message' in choice and 'content' in choice['message']:
                     return choice['message']['content']

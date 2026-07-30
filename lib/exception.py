@@ -14,6 +14,11 @@ class TranslationFailed(Exception):
     pass
 
 
+class TranslationContentFiltered(TranslationFailed):
+    """The provider rejected content rather than transiently failing."""
+    pass
+
+
 class TranslationCanceled(Exception):
     pass
 

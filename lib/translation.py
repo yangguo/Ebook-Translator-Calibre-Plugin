@@ -13,7 +13,8 @@ from ..engines.custom import CustomTranslate
 from .utils import log, sep, trim, dummy, traceback_error
 from .fingerprint import build_cache_identity, build_translation_profile
 from .config import get_config
-from .exception import TranslationFailed, TranslationCanceled
+from .exception import (
+    TranslationFailed, TranslationCanceled, TranslationContentFiltered)
 from .handler import Handler
 from .token_usage import TokenCounter, TokenUsage, token_estimate
 from .glossary import Glossary
@@ -213,6 +214,8 @@ class Translation:
         except TranslationCanceled:
             raise
         except Exception as primary_error:
+            if not self._should_use_fallback(primary_error):
+                raise
             if self.token_usage['reached']:
                 raise TranslationCanceled(_('Translation canceled.'))
             try:
@@ -226,6 +229,14 @@ class Translation:
                 raise TranslationFailed(
                     'Primary engine: {}\nFallback engine: {}'.format(
                         primary_error, fallback_error))
+
+    def _should_use_fallback(self, error):
+        if isinstance(error, TranslationContentFiltered):
+            return True
+        message = str(error).casefold()
+        return not any(marker in message for marker in (
+            'http error 429', 'ratelimit', 'rate limit',
+            'toomanyrequests', 'endpointrpmexceeded'))
 
     def _translate_text(self, row, text, retry=0, interval=0, context=None):
         """Translation engine service error code documentation:

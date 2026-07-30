@@ -10,6 +10,7 @@ from ...lib.translation import (
     get_engine_class, get_translation)
 from ...lib.utils import uid
 from ...lib.exception import TranslationCanceled, TranslationFailed
+from ...lib.exception import TranslationContentFiltered
 from ...lib.cache import Paragraph
 from ...engines.base import Base
 from ...engines.anthropic import ClaudeTranslate
@@ -122,6 +123,28 @@ class TestTranslation(unittest.TestCase):
 
         self.assertEqual('fallback result', result)
         fallback.translate.assert_called_once_with('text')
+
+    def test_rate_limit_does_not_switch_to_fallback(self):
+        fallback = Mock()
+        self.translator.translate.side_effect = Exception(
+            'HTTP Error 429: Too Many Requests')
+        translation = Translation(self.translator, self.glossary, fallback)
+
+        with self.assertRaisesRegex(Exception, '429'):
+            translation._translate_once('text')
+
+        fallback.translate.assert_not_called()
+
+    def test_content_filter_switches_to_fallback(self):
+        fallback = Mock()
+        fallback.translate.return_value = 'fallback result'
+        self.translator.translate.side_effect = TranslationContentFiltered()
+        translation = Translation(self.translator, self.glossary, fallback)
+
+        result, engine = translation._translate_once('text')
+
+        self.assertEqual('fallback result', result)
+        self.assertIs(fallback, engine)
 
     def test_translate_text_uses_primary_result(self):
         fallback = Mock()
