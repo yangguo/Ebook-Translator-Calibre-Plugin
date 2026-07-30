@@ -1350,6 +1350,15 @@ class TestOpenAIContentFilter(unittest.TestCase):
                 'choices': [{'finish_reason': 'content_filter',
                              'message': {'content': ''}}]}))
 
+    def test_stream_content_filter_is_explicit(self):
+        ChatgptTranslate.set_config({'api_keys': ['a'], 'stream': True})
+        translator = ChatgptTranslate()
+        response = Mock()
+        response.readline.side_effect = [
+            b'data: {"choices":[{"finish_reason":"content_filter"}]}']
+        with self.assertRaises(TranslationContentFiltered):
+            list(translator.get_result(response))
+
 
 class TestFunction(unittest.TestCase):
     def test_create_engine_template(self):

@@ -170,6 +170,10 @@ class ChatgptTranslate(GenAI):
                     # Handle different streaming response schemas
                     if 'choices' in data and len(data['choices']) > 0:
                         choice = data['choices'][0]
+                        if choice.get('finish_reason') == 'content_filter':
+                            raise TranslationContentFiltered(
+                                'The provider content filter blocked this '
+                                'translation.')
                         # Standard streaming format
                         if 'delta' in choice and 'content' in choice['delta']:
                             content = choice['delta']['content']
