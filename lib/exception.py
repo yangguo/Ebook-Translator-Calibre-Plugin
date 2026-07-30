@@ -14,8 +14,13 @@ class TranslationFailed(Exception):
     pass
 
 
-class TranslationContentFiltered(TranslationFailed):
-    """The provider rejected content rather than transiently failing."""
+class TranslationRejected(TranslationFailed):
+    """The provider explicitly declined this translation request."""
+    pass
+
+
+class TranslationContentFiltered(TranslationRejected):
+    """The provider content filter blocked this translation."""
     pass
 
 

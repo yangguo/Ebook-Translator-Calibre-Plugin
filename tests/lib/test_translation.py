@@ -9,8 +9,9 @@ from ...lib.translation import (
     Glossary, ProgressBar, Translation, build_translation_cache_identity,
     get_engine_class, get_translation)
 from ...lib.utils import uid
-from ...lib.exception import TranslationCanceled, TranslationFailed
-from ...lib.exception import TranslationContentFiltered
+from ...lib.exception import (
+    TranslationCanceled, TranslationContentFiltered, TranslationFailed,
+    TranslationRejected)
 from ...lib.cache import Paragraph
 from ...engines.base import Base
 from ...engines.anthropic import ClaudeTranslate
@@ -112,17 +113,17 @@ class TestTranslation(unittest.TestCase):
         self.assertEqual(0, self.translation.token_usage['total_tokens'])
         self.assertEqual(0, self.translation.token_limit)
 
-    def test_translate_text_uses_fallback_when_primary_errors(self):
+    def test_transient_primary_error_does_not_switch_to_fallback(self):
         fallback = Mock()
         self.translator.translate.side_effect = Exception('primary failed')
         fallback.translate.return_value = 'fallback result'
         translation = Translation(
             self.translator, self.glossary, fallback, ['cannot translate'])
 
-        result = translation.translate_text(0, 'text')
+        with self.assertRaisesRegex(Exception, 'primary failed'):
+            translation._translate_once('text')
 
-        self.assertEqual('fallback result', result)
-        fallback.translate.assert_called_once_with('text')
+        fallback.translate.assert_not_called()
 
     def test_rate_limit_does_not_switch_to_fallback(self):
         fallback = Mock()
@@ -184,7 +185,8 @@ class TestTranslation(unittest.TestCase):
 
     def test_translate_text_accepts_token_limit_with_fallback(self):
         fallback = Mock()
-        self.translator.translate.side_effect = Exception('primary failed')
+        self.translator.translate.side_effect = TranslationRejected(
+            'primary refused')
         fallback.translate.return_value = 'fallback result'
         translation = Translation(
             self.translator, self.glossary, fallback, ['cannot translate'],
@@ -202,7 +204,7 @@ class TestTranslation(unittest.TestCase):
         def fail_primary(_text):
             primary._begin_token_request('primary request')
             primary.set_token_usage(8, 0, 8)
-            raise RuntimeError('primary failed')
+            raise TranslationRejected('primary refused')
 
         def use_fallback(_text):
             fallback._begin_token_request('fallback request')
@@ -221,7 +223,8 @@ class TestTranslation(unittest.TestCase):
 
     def test_tracks_paid_fallback_when_primary_is_free(self):
         self.translator.free = True
-        self.translator.translate.side_effect = RuntimeError('primary failed')
+        self.translator.translate.side_effect = TranslationRejected(
+            'primary refused')
         fallback = Mock(free=False)
         fallback.translate.return_value = 'fallback result'
         fallback.consume_token_usage.return_value = SimpleNamespace(
@@ -255,6 +258,7 @@ class TestTranslation(unittest.TestCase):
                     primary.translate.side_effect = primary_result
                 else:
                     primary.translate.return_value = primary_result
+                primary.max_error_count = 0
                 primary.consume_token_usage.return_value = SimpleNamespace(
                     input_tokens=8, output_tokens=2, total_tokens=10,
                     estimated=False)
@@ -271,7 +275,7 @@ class TestTranslation(unittest.TestCase):
 
     def test_starts_fallback_when_failed_primary_is_below_soft_limit(self):
         primary = Mock(free=False)
-        primary.translate.side_effect = RuntimeError('primary failed')
+        primary.translate.side_effect = TranslationRejected('primary refused')
         primary.consume_token_usage.return_value = SimpleNamespace(
             input_tokens=7, output_tokens=2, total_tokens=9,
             estimated=False)
@@ -357,7 +361,8 @@ class TestTranslation(unittest.TestCase):
 
     def test_translate_text_fails_after_both_engines_fail(self):
         fallback = Mock()
-        self.translator.translate.side_effect = Exception('primary failed')
+        self.translator.translate.side_effect = TranslationRejected(
+            'primary refused')
         fallback.translate.side_effect = Exception('fallback failed')
         self.translator.request_attempt = 0
         self.translator.max_error_count = 10
@@ -368,7 +373,7 @@ class TestTranslation(unittest.TestCase):
         with self.assertRaises(TranslationFailed) as cm:
             translation.translate_text(0, 'text')
 
-        self.assertIn('primary failed', str(cm.exception))
+        self.assertIn('primary refused', str(cm.exception))
         self.assertIn('fallback failed', str(cm.exception))
 
     def test_translate_text_does_not_fallback_when_primary_cancels(self):
@@ -384,7 +389,8 @@ class TestTranslation(unittest.TestCase):
 
     def test_translate_paragraph_records_fallback_engine(self):
         fallback = Mock()
-        self.translator.translate.side_effect = Exception('primary failed')
+        self.translator.translate.side_effect = TranslationRejected(
+            'primary refused')
         fallback.translate.return_value = 'fallback result'
         fallback.name = 'Fallback'
         fallback.merge_enabled = False

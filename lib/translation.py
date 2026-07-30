@@ -14,7 +14,7 @@ from .utils import log, sep, trim, dummy, traceback_error
 from .fingerprint import build_cache_identity, build_translation_profile
 from .config import get_config
 from .exception import (
-    TranslationFailed, TranslationCanceled, TranslationContentFiltered)
+    TranslationFailed, TranslationCanceled, TranslationRejected)
 from .handler import Handler
 from .token_usage import TokenCounter, TokenUsage, token_estimate
 from .glossary import Glossary
@@ -172,10 +172,10 @@ class Translation:
                 self.record_token_usage(translator, text, translation)
                 usage_recorded = True
             if not translation or not translation.strip():
-                raise TranslationFailed(
+                raise TranslationRejected(
                     _('The translation engine returned an empty result.'))
             if check_refusal and self._is_refusal(translation):
-                raise TranslationFailed(_(
+                raise TranslationRejected(_(
                     'The translation engine refused to translate the content.'))
             return translation
         except TranslationCanceled:
@@ -231,12 +231,7 @@ class Translation:
                         primary_error, fallback_error))
 
     def _should_use_fallback(self, error):
-        if isinstance(error, TranslationContentFiltered):
-            return True
-        message = str(error).casefold()
-        return not any(marker in message for marker in (
-            'http error 429', 'ratelimit', 'rate limit',
-            'toomanyrequests', 'endpointrpmexceeded'))
+        return isinstance(error, TranslationRejected)
 
     def _translate_text(self, row, text, retry=0, interval=0, context=None):
         """Translation engine service error code documentation:
