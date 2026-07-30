@@ -7,6 +7,8 @@ from ..engines.base import PromptContext
 _REPAIR_RESPONSE = re.compile(
     r'\A\[\[\[TRANSLATION\]\]\]\n?(.*?)\n?\[\[\[/TRANSLATION\]\]\]\Z',
     re.DOTALL)
+_REPAIR_MARKER_LINE = re.compile(
+    r'^\s*\[\[\[/?TRANSLATION\]\]\]\s*$', re.MULTILINE)
 
 
 def parse_repair_response(response):
@@ -74,7 +76,7 @@ class StructuralRepairer:
                 continue
             repaired = parse_repair_response(response)
             if repaired is None and isinstance(response, str):
-                repaired = response.strip()
+                repaired = _REPAIR_MARKER_LINE.sub('', response).strip()
             if not repaired or not repaired.strip():
                 details['repair_attempts'].append({
                     'attempt': attempt + 1,

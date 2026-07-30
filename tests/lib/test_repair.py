@@ -68,6 +68,17 @@ class TestStructuralRepairer(unittest.TestCase):
             '{{id_000001}} {{id_000002}}\n\n第二段', result.translation)
         self.assertEqual([], result.report.blocking)
 
+    def test_strips_orphaned_repair_marker_from_unwrapped_response(self):
+        result = self.repairer().repair(
+            self.source, self.candidate, self.report,
+            lambda content, context: (
+                '[[[TRANSLATION]]]\n{{id_000001}} {{id_000002}}\n\n第二段'),
+            separator='\n\n')
+
+        self.assertTrue(result.repaired)
+        self.assertEqual(
+            '{{id_000001}} {{id_000002}}\n\n第二段', result.translation)
+
     def test_rejects_partial_repair_and_preserves_original(self):
         result = self.repairer().repair(
             self.source, self.candidate, self.report,
