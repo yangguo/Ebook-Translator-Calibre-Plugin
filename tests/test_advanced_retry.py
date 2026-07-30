@@ -1,11 +1,32 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from ..advanced import AdvancedTranslation
 
 
 class TestAdvancedRetryBehavior(unittest.TestCase):
+    @patch('calibre_plugins.ebook_translator.advanced.get_translation')
+    @patch('calibre_plugins.ebook_translator.advanced.get_translator')
+    def test_quality_translation_uses_configured_engine_instance(
+            self, mock_get_translator, mock_get_translation):
+        engine_class = object()
+        translator = Mock()
+        translation = Mock()
+        mock_get_translator.return_value = translator
+        mock_get_translation.return_value = translation
+        dialog = SimpleNamespace(
+            current_engine=engine_class,
+            ebook=SimpleNamespace(source_lang='English', target_lang='Chinese'))
+
+        result = AdvancedTranslation._get_quality_translation(dialog)
+
+        self.assertIs(translation, result)
+        mock_get_translator.assert_called_once_with(engine_class)
+        translator.set_source_lang.assert_called_once_with('English')
+        translator.set_target_lang.assert_called_once_with('Chinese')
+        mock_get_translation.assert_called_once_with(translator)
+
     def make_dialog(self, token_limit_reached, failures, answer='yes'):
         trans_worker = SimpleNamespace(
             token_limit_reached=token_limit_reached,

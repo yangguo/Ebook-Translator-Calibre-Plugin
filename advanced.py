@@ -500,6 +500,12 @@ class AdvancedTranslation(QDialog):
         self.preparation_thread.start()
         self.preparation_worker.start.emit()
 
+    def _get_quality_translation(self):
+        translator = get_translator(self.current_engine)
+        translator.set_source_lang(self.ebook.source_lang)
+        translator.set_target_lang(self.ebook.target_lang)
+        return get_translation(translator)
+
     def _handle_translation_finished(self):
         if self.translate_all and not self.trans_worker.cancel_request() \
                 and not self.trans_worker.token_limit_reached:
@@ -986,7 +992,7 @@ class AdvancedTranslation(QDialog):
                     'you sure you want to output without checking alignment?')
                 if self.alert.ask(message) != 'yes':
                     return
-            summary = get_translation(self.current_engine).quality_summary(
+            summary = self._get_quality_translation().quality_summary(
                 self.table.paragraphs)
             if summary['warning'] or summary['blocking']:
                 message = _(
