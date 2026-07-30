@@ -57,6 +57,17 @@ class TestStructuralRepairer(unittest.TestCase):
         self.assertIn(self.source, calls[0][0])
         self.assertEqual([], result.report.blocking)
 
+    def test_accepts_valid_unwrapped_repair_response(self):
+        result = self.repairer().repair(
+            self.source, self.candidate, self.report,
+            lambda content, context: '{{id_000001}} {{id_000002}}\n\n第二段',
+            separator='\n\n')
+
+        self.assertTrue(result.repaired)
+        self.assertEqual(
+            '{{id_000001}} {{id_000002}}\n\n第二段', result.translation)
+        self.assertEqual([], result.report.blocking)
+
     def test_rejects_partial_repair_and_preserves_original(self):
         result = self.repairer().repair(
             self.source, self.candidate, self.report,

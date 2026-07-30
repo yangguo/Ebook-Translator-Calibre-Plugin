@@ -73,6 +73,8 @@ class StructuralRepairer:
                 })
                 continue
             repaired = parse_repair_response(response)
+            if repaired is None and isinstance(response, str):
+                repaired = response.strip()
             if not repaired or not repaired.strip():
                 details['repair_attempts'].append({
                     'attempt': attempt + 1,

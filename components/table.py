@@ -274,6 +274,9 @@ class AdvancedTranslationTable(QTableWidget):
             elif content_type == 'translation_text':
                 content = '' if paragraph.translation is None else \
                     paragraph.translation.lower()
+            elif content_type == 'quality':
+                content = ' '.join(
+                    getattr(paragraph, 'quality_flags', []) or []).lower()
             else:
                 content = paragraph.original.lower()
             if text.lower() not in content:

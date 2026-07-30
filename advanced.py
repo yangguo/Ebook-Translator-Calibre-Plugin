@@ -627,6 +627,7 @@ class AdvancedTranslation(QDialog):
         content_types.addItem(_('Original Text'), 'original_text')
         content_types.addItem(_('Original Code'), 'original_code')
         content_types.addItem(_('Translation Text'), 'translation_text')
+        content_types.addItem(_('Quality'), 'quality')
 
         search_input = QLineEdit()
         search_input.setPlaceholderText(_('keyword for filtering'))
