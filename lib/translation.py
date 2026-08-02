@@ -19,7 +19,7 @@ from .handler import Handler
 from .token_usage import TokenCounter, TokenUsage, token_estimate
 from .glossary import Glossary
 from .quality import QualityReport, TranslationQualityValidator
-from .repair import RepairPolicy, StructuralRepairer
+from .repair import RepairPolicy, StructuralRepairer, strip_repair_markers
 
 
 load_translations()  # type: ignore
@@ -325,6 +325,7 @@ class Translation:
             else:
                 temp = ''.join([char for char in translation])
             translation = temp
+        translation = strip_repair_markers(translation)
         if not isinstance(text, str) or not isinstance(translation, str):
             # Paragraph data is always text in production. This defensive
             # fallback keeps third-party callers with non-text placeholders

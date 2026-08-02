@@ -425,6 +425,23 @@ class TestTranslation(unittest.TestCase):
         self.assertEqual([], paragraph.quality_flags)
         self.assertEqual('clean', paragraph.review_state)
 
+    def test_translate_paragraph_strips_orphaned_repair_marker(self):
+        engine = Mock(free=True, supports_prompt_context=False)
+        engine.merge_enabled = False
+        engine.placeholder = Base.placeholder
+        engine.separator = '\n\n'
+        engine.name = 'Test Engine'
+        engine.get_target_lang.return_value = 'zh'
+        engine.translate.return_value = '[[[TRANSLATION]]]\n你好世界'
+        glossary = Glossary(Base.placeholder)
+        paragraph = Paragraph('id', 'hash', '', 'Hello world', translation='')
+        translation = Translation(engine, glossary)
+
+        translation.translate_paragraph(paragraph)
+
+        self.assertEqual('你好世界', paragraph.translation)
+        self.assertNotIn('[[[TRANSLATION]]]', paragraph.translation)
+
     def test_paragraph_repairs_structural_failure_before_restore(self):
         engine = Mock(free=True, supports_prompt_context=True)
         engine.merge_enabled = True

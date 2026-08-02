@@ -25,6 +25,12 @@ def parse_repair_response(response):
     return translation
 
 
+def strip_repair_markers(response):
+    if not isinstance(response, str):
+        return response
+    return _REPAIR_MARKER_LINE.sub('', response).strip()
+
+
 @dataclass(frozen=True)
 class RepairPolicy:
     attempts: int = 2
@@ -76,7 +82,7 @@ class StructuralRepairer:
                 continue
             repaired = parse_repair_response(response)
             if repaired is None and isinstance(response, str):
-                repaired = _REPAIR_MARKER_LINE.sub('', response).strip()
+                repaired = strip_repair_markers(response)
             if not repaired or not repaired.strip():
                 details['repair_attempts'].append({
                     'attempt': attempt + 1,
