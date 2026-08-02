@@ -294,6 +294,22 @@ class TestTranslationCacheQuality(unittest.TestCase):
         finally:
             cache.close()
 
+    def test_cache_read_strips_translation_markers(self):
+        cache = TranslationCache('marker-cache')
+        try:
+            cache.save([(
+                1, 'paragraph-md5', '<p>Hello</p>', 'Hello', False, None,
+                'chapter.xhtml')])
+            cache.update_paragraph(Paragraph(
+                1, 'paragraph-md5', '<p>Hello</p>', 'Hello', translation=
+                '[[[TRANSLATION]]]译文'))
+
+            paragraph = cache.paragraph(1)
+
+            self.assertEqual('译文', paragraph.translation)
+        finally:
+            cache.close()
+
     def test_update_paragraph_commits_translation_and_quality_together(self):
         cache = TranslationCache('atomic-quality')
         try:

@@ -672,6 +672,9 @@ class TranslationCache:
             self.connection.commit()
 
     def _apply_quality(self, paragraph):
+        if paragraph.translation:
+            from .repair import strip_repair_markers
+            paragraph.translation = strip_repair_markers(paragraph.translation)
         quality = self.get_quality(paragraph.id)
         if quality is not None:
             paragraph.quality_flags = quality.flags

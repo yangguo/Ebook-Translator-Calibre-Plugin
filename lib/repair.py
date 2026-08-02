@@ -28,7 +28,14 @@ def parse_repair_response(response):
 def strip_repair_markers(response):
     if not isinstance(response, str):
         return response
-    return _REPAIR_MARKER_LINE.sub('', response).strip()
+    translation = response.strip()
+    opening = '[[[TRANSLATION]]]'
+    closing = '[[[/TRANSLATION]]]'
+    while translation.startswith(opening):
+        translation = translation[len(opening):].lstrip()
+    while translation.endswith(closing):
+        translation = translation[:-len(closing)].rstrip()
+    return _REPAIR_MARKER_LINE.sub('', translation).strip()
 
 
 @dataclass(frozen=True)

@@ -3,10 +3,17 @@ import unittest
 from ...engines.base import PromptContext
 from ...lib.quality import TranslationQualityValidator
 from ...lib.repair import (
-    RepairPolicy, StructuralRepairer, parse_repair_response)
+    RepairPolicy, StructuralRepairer, parse_repair_response,
+    strip_repair_markers)
 
 
 class TestRepairResponse(unittest.TestCase):
+    def test_strips_markers_at_translation_boundaries(self):
+        self.assertEqual(
+            '译文', strip_repair_markers('[[[TRANSLATION]]]译文[[[/TRANSLATION]]]'))
+        self.assertEqual(
+            '译文', strip_repair_markers('[[[TRANSLATION]]]\n译文'))
+
     def test_parses_one_complete_sentinel_block_only(self):
         self.assertEqual(
             'repaired', parse_repair_response('[[[TRANSLATION]]]\nrepaired\n[[[/TRANSLATION]]]'))
