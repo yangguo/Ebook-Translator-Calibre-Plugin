@@ -1,3 +1,20 @@
+## v2.6.5
+
+Fork release with the following fixes and improvements:
+
+- Restrict fallback-engine switching to explicit refusals, empty responses,
+  and content-filter results; transient API failures remain on the primary
+  retry path.
+- Add translation-quality checks, `Needs Review` and `Quality` filtering,
+  and conservative structural repair for placeholders and merged segments.
+- Prevent structural-repair response markers such as
+  `[[[TRANSLATION]]]` from leaking into new or cached translations.
+- Fix output quality checks to initialize the selected engine instance with
+  the current source and target languages.
+- Release the community fork as version 2.6.5.
+
+---
+
 ## v2.6.0
 
 - Added secret-free cache fingerprints and non-destructive, read-only legacy-cache import.
