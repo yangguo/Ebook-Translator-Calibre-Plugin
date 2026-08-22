@@ -1,3 +1,11 @@
+## v2.6.6
+
+- Sync the Microsoft Edge (Free) engine with upstream: switch to the
+  `edge.microsoft.com/translate/translatetext` endpoint, which no longer
+  requires JWT authorization (upstream `d56b4d4`, fixes #601).
+
+---
+
 ## v2.6.5
 
 Fork release with the following fixes and improvements:
