@@ -4,8 +4,8 @@ from pathlib import Path
 
 from ...engines.base import Base
 from ...lib.fingerprint import (
-    build_cache_identity, build_translation_profile, canonical_sha256,
-    sha256_file)
+    QUALITY_PIPELINE_VERSION, build_cache_identity, build_translation_profile,
+    canonical_sha256, sha256_file)
 
 
 class ProfileEngine(Base):
@@ -94,13 +94,21 @@ class TestFingerprint(unittest.TestCase):
             glossary.write_text('source\ntarget', encoding='utf-8')
             profile = build_translation_profile(
                 primary, fallback, 'English', 'Chinese', '1800', 'utf-8',
-                str(glossary), ['cannot translate'], True, 2)
+                str(glossary), ['cannot translate'], True, 2, True)
             changed = build_translation_profile(
                 primary, fallback, 'English', 'Chinese', '1800', 'utf-8',
-                str(glossary), ['cannot translate'], False, 2)
+                str(glossary), ['cannot translate'], False, 2, True)
+            warning_changed = build_translation_profile(
+                primary, fallback, 'English', 'Chinese', '1800', 'utf-8',
+                str(glossary), ['cannot translate'], True, 2, False)
 
         self.assertEqual('Profile engine', profile['primary']['engine'])
         self.assertEqual('Fallback engine', profile['fallback']['engine'])
         self.assertIn('glossary_sha256', profile)
+        self.assertTrue(profile['warning_repair_enabled'])
+        self.assertEqual(
+            QUALITY_PIPELINE_VERSION, profile['quality_pipeline_version'])
         self.assertNotIn('super-secret', repr(profile))
         self.assertNotEqual(canonical_sha256(profile), canonical_sha256(changed))
+        self.assertNotEqual(
+            canonical_sha256(profile), canonical_sha256(warning_changed))

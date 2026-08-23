@@ -19,7 +19,8 @@ from .handler import Handler
 from .token_usage import TokenCounter, TokenUsage, token_estimate
 from .glossary import Glossary
 from .quality import QualityReport, TranslationQualityValidator
-from .repair import RepairPolicy, StructuralRepairer, strip_repair_markers
+from .repair import (
+    RepairPolicy, StructuralRepairer, WarningRepairer, strip_repair_markers)
 
 
 load_translations()  # type: ignore
@@ -46,7 +47,7 @@ class ProgressBar:
 class Translation:
     def __init__(self, translator, glossary, fallback_translator=None,
                  refusal_keywords=None, token_limit=0, repair_enabled=True,
-                 repair_attempts=2):
+                 repair_attempts=2, warning_repair_enabled=True):
         self.translator = translator
         self.glossary = glossary
         self.fallback_translator = fallback_translator
@@ -77,6 +78,9 @@ class Translation:
         self.quality_validator = TranslationQualityValidator()
         self.repair_enabled = repair_enabled
         self.repairer = StructuralRepairer(
+            self.quality_validator, RepairPolicy(repair_attempts))
+        self.warning_repair_enabled = warning_repair_enabled
+        self.warning_repairer = WarningRepairer(
             self.quality_validator, RepairPolicy(repair_attempts))
 
     @property
@@ -299,6 +303,7 @@ class Translation:
         self.streaming('')
         self.streaming(_('Translating...'))
         glossary_match = None
+        suffix = ''
         if isinstance(self.glossary, Glossary):
             glossary_match = self.glossary.prepare(paragraph.original)
             text = glossary_match.content
@@ -362,29 +367,74 @@ class Translation:
                 separator=translator.separator if merge_enabled else None,
                 placeholder_pattern=placeholder[1],
                 cancelled=self.cancel_request,
-                token_reached=lambda: self.token_usage['reached'])
+                token_reached=lambda: self.token_usage['reached'],
+                system_prefix=suffix)
             translation = repair.translation
             structural = repair.report
             repair_details = repair.details
             repaired = repair.repaired
-        if glossary_match is not None:
-            translation = self.glossary.restore(translation, glossary_match)
-        else:
-            translation = self.glossary.restore(translation)
+        raw_translation = translation
+        translation = self._restore_glossary(raw_translation, glossary_match)
         paragraph.translation = translation.strip()
         final = self.quality_validator.validate_final(
             paragraph.original, paragraph.translation) \
             if isinstance(paragraph.original, str) else QualityReport()
+        warning_repair_details = {'warning_repair_attempts': []}
+        warning_repaired = False
+        if self.warning_repair_enabled and not structural.blocking \
+                and final.warnings and getattr(
+                    translator, 'supports_prompt_context', False) is True:
+            def validate_warning_candidate(candidate):
+                return self._restore_warning_candidate(
+                    text, candidate,
+                    translator.separator if merge_enabled else None,
+                    placeholder[1], glossary_match)
+
+            warning_repair = self.warning_repairer.repair(
+                paragraph.original, raw_translation, final,
+                self._warning_translator(translator),
+                prompt_source=text,
+                cancelled=self.cancel_request,
+                token_reached=lambda: self.token_usage['reached'],
+                validate_candidate=validate_warning_candidate,
+                system_prefix=suffix)
+            warning_repair_details = warning_repair.details
+            if warning_repair.repaired:
+                paragraph.translation = warning_repair.translation
+                final = warning_repair.report
+                warning_repaired = True
         quality = QualityReport(structural.findings + final.findings)
         flags, details, state = quality.to_record()
         details.update(repair_details)
-        details['repaired'] = repaired
+        details.update(warning_repair_details)
+        details['repaired'] = repaired or warning_repaired
         paragraph.quality_flags = flags
         paragraph.quality_details = details
         paragraph.review_state = state
         paragraph.engine_name = translator.name
         paragraph.target_lang = translator.get_target_lang()
         paragraph.is_cache = False
+
+    def _restore_glossary(self, content, glossary_match):
+        if glossary_match is not None:
+            return self.glossary.restore(content, glossary_match)
+        return self.glossary.restore(content)
+
+    def _restore_warning_candidate(
+            self, source, candidate, separator, placeholder_pattern,
+            glossary_match):
+        structural = self.quality_validator.validate_structural(
+            source, candidate, separator, placeholder_pattern)
+        if structural.blocking:
+            return None
+        return self._restore_glossary(candidate, glossary_match)
+
+    def _warning_translator(self, translator):
+        """Translate a warning retry before any glossary placeholders restore."""
+        def translate(content, context):
+            return self._translate_with(
+                translator, content, check_refusal=False, context=context)
+        return translate
 
     def process_translation(self, paragraph):
         self.progress(
@@ -569,7 +619,8 @@ def build_translation_cache_identity(
         merge_length, encoding, glossary_path,
         config.get('fallback_refusal_keywords') or [],
         config.get('structural_repair_enabled', True),
-        config.get('structural_repair_attempts', 2))
+        config.get('structural_repair_attempts', 2),
+        config.get('quality_warning_repair_enabled', True))
     legacy_encoding = '' if encoding.lower() == 'utf-8' else encoding.lower()
     return build_cache_identity(
         input_path, profile,
@@ -589,11 +640,14 @@ def get_translation(translator, log=None):
     repair_attempts = config.get('structural_repair_attempts')
     if repair_attempts is None:
         repair_attempts = 2
+    warning_repair_enabled = config.get('quality_warning_repair_enabled')
+    if warning_repair_enabled is None:
+        warning_repair_enabled = True
     translation = Translation(
         translator, glossary, fallback_translator,
         config.get('fallback_refusal_keywords') or [],
         effective_token_limit(translator, fallback_translator),
-        repair_enabled, repair_attempts)
+        repair_enabled, repair_attempts, warning_repair_enabled)
     if config.get('log_translation'):
         translation.set_logging(log)
     return translation

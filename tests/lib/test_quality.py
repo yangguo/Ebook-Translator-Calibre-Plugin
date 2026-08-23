@@ -55,6 +55,88 @@ class TestTranslationQualityValidator(unittest.TestCase):
         self.assertIn('repetition', [item.code for item in report.warnings])
         self.assertEqual(translation, report.translation)
 
+    def test_fullwidth_digits_do_not_trigger_number_mismatch(self):
+        report = self.validator.validate_final(
+            'The API rate limit is 25 requests.', 'API 速率限制为２５个请求。')
+
+        self.assertNotIn(
+            'number_mismatch', [item.code for item in report.warnings])
+
+    def test_fullwidth_numeric_punctuation_does_not_trigger_mismatch(self):
+        report = self.validator.validate_final(
+            'The rate changed by -1.5%.', '变化为－１．５％。')
+
+        self.assertNotIn(
+            'number_mismatch', [item.code for item in report.warnings])
+
+    def test_thousands_separator_variants_are_equivalent(self):
+        report = self.validator.validate_final(
+            'The city has 1,000 residents.', '这座城市有1000名居民。')
+
+        self.assertNotIn(
+            'number_mismatch', [item.code for item in report.warnings])
+
+    def test_list_separator_is_not_normalized_as_thousands_grouping(self):
+        report = self.validator.validate_final(
+            'Use values 1,2.', '使用值12。')
+
+        self.assertIn(
+            'number_mismatch', [item.code for item in report.warnings])
+
+    def test_url_comparison_ignores_case_and_fullwidth_punctuation(self):
+        report = self.validator.validate_final(
+            'Visit https://Example.test/Page for details.',
+            '详情请访问 https://example.test/Page。')
+
+        self.assertNotIn(
+            'url_mismatch', [item.code for item in report.warnings])
+
+    def test_url_comparison_preserves_path_and_query_case(self):
+        report = self.validator.validate_final(
+            'Visit https://example.test/Case?Token=ABC for details.',
+            '详情请访问 https://example.test/case?Token=ABC。')
+
+        self.assertIn(
+            'url_mismatch', [item.code for item in report.warnings])
+
+    def test_url_trailing_quotes_and_brackets_are_ignored(self):
+        quoted = self.validator.validate_final(
+            'Visit https://Example.test/Page for details.',
+            '详情请访问 "https://example.test/Page"。')
+        bracketed = self.validator.validate_final(
+            'See https://Example.test/Page now.',
+            '参见 [https://example.test/Page]。')
+        cjk_parenthesized = self.validator.validate_final(
+            'Open https://Example.test/Page.',
+            '打开（https://example.test/Page）。')
+        nested = self.validator.validate_final(
+            'Open https://Example.test/Page.',
+            '打开“[https://example.test/Page]”。')
+
+        for report in (quoted, bracketed, cjk_parenthesized, nested):
+            self.assertNotIn(
+                'url_mismatch', [item.code for item in report.warnings])
+
+    def test_url_comparison_preserves_unwrapped_terminal_delimiters(self):
+        cases = (
+            ('See https://example.test/path\'',
+             'See https://example.test/path'),
+            ('See https://example.test/path]',
+             'See https://example.test/path'),
+        )
+
+        for source, translation in cases:
+            with self.subTest(source=source):
+                report = self.validator.validate_final(source, translation)
+
+                self.assertIn(
+                    'url_mismatch', [item.code for item in report.warnings])
+
+    def test_untranslatable_source_does_not_flag_unchanged_output(self):
+        report = self.validator.validate_final('3.14 * 2 = 6.28', '3.14*2=6.28')
+
+        self.assertEqual([], report.warnings)
+
     def test_report_round_trips_to_cache_record(self):
         report = self.validator.validate_final('Source text', '')
 

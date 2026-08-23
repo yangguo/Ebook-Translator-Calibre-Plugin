@@ -1,12 +1,26 @@
 import re
 from dataclasses import dataclass
 from collections import Counter
+from urllib.parse import urlsplit, urlunsplit
 
 
 _URL_PATTERN = re.compile(r'https?://[^\s<>()]+')
+# Only ASCII identifier characters may precede a number: \w also matches
+# CJK characters, which would hide digits written directly against hanzi
+# (e.g. 有1000名居民) and flood the review list with false mismatches.
 _NUMBER_PATTERN = re.compile(
-    r'(?<![\w_])[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?')
+    r'(?<![A-Za-z0-9_])[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?')
 _PLACEHOLDER_PATTERN = re.compile(r'\{\{\s*id\s*_\s*(\d+)\s*\}\}')
+# Engines targeting CJK languages often emit full-width numeric punctuation;
+# normalize it before comparing numbers.
+_FULLWIDTH_TABLE = str.maketrans({
+    chr(0xFF10 + index): str(index) for index in range(10)} | {
+        '％': '%', '，': ',', '．': '.', '＋': '+', '－': '-'})
+_URL_TRAILING_PUNCTUATION = '.,;:!?。，；：！？、'
+_URL_CLOSING_WRAPPERS = {
+    '\'': '\'', '"': '"', '”': '“', '’': '‘', '」': '「',
+    '』': '『', '】': '【', '》': '《', '）': '（', ']': '[',
+}
 
 
 @dataclass(frozen=True)
@@ -92,7 +106,8 @@ class TranslationQualityValidator:
                     'actual': sorted(translation_numbers.elements()),
                 }))
 
-        if self._normalized(source) == self._normalized(translation):
+        if any(char.isalpha() for char in source) and \
+                self._normalized(source) == self._normalized(translation):
             findings.append(QualityFinding('unchanged_output', 'warning', {}))
 
         source_length = len(self._normalized(source))
@@ -112,11 +127,55 @@ class TranslationQualityValidator:
         return Counter(_PLACEHOLDER_PATTERN.findall(text))
 
     def _urls(self, text):
-        return Counter(match.rstrip('.,;:!?') for match in _URL_PATTERN.findall(text))
+        return Counter(
+            self._normalize_url(
+                self._strip_url_trailing_wrappers(match, text))
+            for match in _URL_PATTERN.finditer(text))
+
+    def _strip_url_trailing_wrappers(self, match, text):
+        value = match.group().rstrip(_URL_TRAILING_PUNCTUATION)
+        suffix_start = len(value)
+        while suffix_start and \
+                value[suffix_start - 1] in _URL_CLOSING_WRAPPERS:
+            suffix_start -= 1
+
+        wrapper_length = 0
+        for index, closing in enumerate(value[suffix_start:]):
+            opening_index = match.start() - 1 - index
+            if opening_index < 0 or \
+                    _URL_CLOSING_WRAPPERS[closing] != text[opening_index]:
+                break
+            wrapper_length += 1
+        if wrapper_length:
+            return value[:-wrapper_length]
+        return value
+
+    def _normalize_url(self, value):
+        try:
+            parsed = urlsplit(value)
+            hostname = parsed.hostname
+            port = parsed.port
+        except ValueError:
+            return value
+        if hostname is None:
+            return value
+        if ':' in hostname and not hostname.startswith('['):
+            hostname = '[{}]'.format(hostname)
+        userinfo = ''
+        if '@' in parsed.netloc:
+            userinfo = parsed.netloc.rsplit('@', 1)[0] + '@'
+        netloc = userinfo + hostname.casefold()
+        if port is not None:
+            netloc += ':{}'.format(port)
+        return urlunsplit((
+            parsed.scheme.casefold(), netloc, parsed.path,
+            parsed.query, parsed.fragment))
 
     def _numbers(self, text):
         text = _PLACEHOLDER_PATTERN.sub('', text)
-        return Counter(_NUMBER_PATTERN.findall(text))
+        text = text.translate(_FULLWIDTH_TABLE)
+        return Counter(
+            match.replace(',', '') for match in _NUMBER_PATTERN.findall(text))
 
     def _normalized(self, text):
         return re.sub(r'\s+', '', text).casefold()

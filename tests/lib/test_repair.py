@@ -3,8 +3,8 @@ import unittest
 from ...engines.base import PromptContext
 from ...lib.quality import TranslationQualityValidator
 from ...lib.repair import (
-    RepairPolicy, StructuralRepairer, parse_repair_response,
-    strip_repair_markers)
+    RepairPolicy, StructuralRepairer, WarningRepairer,
+    parse_repair_response, strip_repair_markers)
 
 
 class TestRepairResponse(unittest.TestCase):
@@ -13,6 +13,10 @@ class TestRepairResponse(unittest.TestCase):
             '译文', strip_repair_markers('[[[TRANSLATION]]]译文[[[/TRANSLATION]]]'))
         self.assertEqual(
             '译文', strip_repair_markers('[[[TRANSLATION]]]\n译文'))
+        self.assertEqual(
+            '译文', strip_repair_markers('[[[TRANSLATION]]\n译文'))
+        self.assertEqual(
+            '译文', strip_repair_markers('译文\n[[[/TRANSLATION]]'))
 
     def test_parses_one_complete_sentinel_block_only(self):
         self.assertEqual(
@@ -107,3 +111,114 @@ class TestStructuralRepairer(unittest.TestCase):
         self.assertEqual(1, len(calls))
         self.assertEqual(self.candidate, result.translation)
         self.assertEqual(2, self.repairer(20).policy.attempts)
+
+
+class TestWarningRepairer(unittest.TestCase):
+    def setUp(self):
+        self.validator = TranslationQualityValidator()
+        self.source = 'See https://example.test/x for 25 yuan.'
+        self.candidate = '参见 https://other.test/x 与 30 元。'
+        self.report = self.validator.validate_final(self.source, self.candidate)
+
+    def repairer(self, attempts=2):
+        return WarningRepairer(self.validator, RepairPolicy(attempts))
+
+    def test_skips_when_report_has_no_objective_warnings(self):
+        calls = []
+        report = self.validator.validate_final('相同 文本', '相同\n文本')
+        result = self.repairer().repair(
+            '相同 文本', '相同\n文本', report,
+            lambda content, context: calls.append(content),
+            prompt_source='相同 文本')
+
+        self.assertFalse(result.repaired)
+        self.assertEqual([], calls)
+
+    def test_sends_prompt_with_source_candidate_and_instruction(self):
+        calls = []
+
+        def translate(content, context):
+            calls.append((content, context))
+            return ('[[[TRANSLATION]]]\n参见 https://example.test/x 与 25 元。'
+                    '\n[[[/TRANSLATION]]]')
+
+        result = self.repairer().repair(
+            self.source, self.candidate, self.report, translate,
+            prompt_source='wrapped {{id_000001}}')
+
+        self.assertTrue(result.repaired)
+        self.assertIsInstance(calls[0][1], PromptContext)
+        self.assertIn('wrapped {{id_000001}}', calls[0][0])
+        self.assertIn(self.candidate, calls[0][0])
+        self.assertIn('url_mismatch', calls[0][1].system_suffix)
+        self.assertIn('number_mismatch', calls[0][1].system_suffix)
+
+    def test_accepts_retry_that_resolves_findings_without_new_ones(self):
+        fixed = '参见 https://example.test/x 与 25 元。'
+        result = self.repairer().repair(
+            self.source, self.candidate, self.report,
+            lambda content, context:
+                '[[[TRANSLATION]]]\n{}\n[[[/TRANSLATION]]]'.format(fixed),
+            prompt_source=self.source)
+
+        self.assertTrue(result.repaired)
+        self.assertEqual(fixed, result.translation)
+        self.assertEqual((), result.report.findings)
+        self.assertTrue(result.details['repaired'])
+        attempts = result.details['warning_repair_attempts']
+        self.assertEqual([], attempts[-1]['findings'])
+
+    def test_rejects_retry_that_keeps_or_adds_findings(self):
+        # The retry fixes the URL but still loses the number.
+        result = self.repairer().repair(
+            self.source, self.candidate, self.report,
+            lambda content, context:
+                '参见 https://example.test/x。',
+            prompt_source=self.source)
+
+        self.assertFalse(result.repaired)
+        self.assertEqual(self.candidate, result.translation)
+        self.assertEqual(
+            ['number_mismatch'],
+            result.details['warning_repair_attempts'][0]['findings'])
+
+    def test_rejects_blank_retry_and_preserves_original(self):
+        result = self.repairer().repair(
+            self.source, self.candidate, self.report,
+            lambda content, context: '   ',
+            prompt_source=self.source)
+
+        self.assertFalse(result.repaired)
+        self.assertEqual(self.candidate, result.translation)
+
+    def test_prepends_system_prefix_to_repair_instruction(self):
+        calls = []
+        prefix = ' Translate terminology consistently: Acme -> 艾克米.'
+
+        def translate(content, context):
+            calls.append((content, context))
+            return '[[[TRANSLATION]]]\n参见 https://example.test/x 与 25 元。\n[[[/TRANSLATION]]]'
+
+        result = self.repairer().repair(
+            self.source, self.candidate, self.report, translate,
+            prompt_source=self.source, system_prefix=prefix)
+
+        self.assertTrue(result.repaired)
+        self.assertTrue(calls[0][1].system_suffix.startswith(prefix))
+        self.assertIn('url_mismatch', calls[0][1].system_suffix)
+
+    def test_invalid_response_is_recorded_and_bounded(self):
+        calls = []
+        result = self.repairer().repair(
+            self.source, self.candidate, self.report,
+            lambda content, context: calls.append(content) or '',
+            prompt_source=self.source,
+            cancelled=lambda: len(calls) == 2)
+
+        self.assertEqual(2, len(calls))
+        self.assertFalse(result.repaired)
+        self.assertEqual(self.candidate, result.translation)
+        self.assertEqual(2, len(result.details['warning_repair_attempts']))
+        self.assertEqual(
+            'invalid_response',
+            result.details['warning_repair_attempts'][0]['error'])

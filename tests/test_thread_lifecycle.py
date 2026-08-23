@@ -16,6 +16,7 @@ from ..advanced import AdvancedTranslation, PreparationWorker, TranslationWorker
 from ..components import chatgpt, engine
 from ..components.chatgpt import ChatgptBatchTranslationManager
 from ..components.engine import EngineTester, EngineWorker
+from ..lib.fingerprint import QUALITY_PIPELINE_VERSION
 from .. import setting
 from ..setting import TranslationSetting
 
@@ -83,6 +84,44 @@ class TestDialogThreadOwnership(unittest.TestCase):
 
 
 class TestWorkerExceptionCleanup(unittest.TestCase):
+    def test_preparation_records_current_quality_pipeline_version(self):
+        class Ebook:
+            source_lang = 'English'
+            target_lang = 'Chinese'
+            target_direction = 'ltr'
+            encoding = 'utf-8'
+            input_format = 'epub'
+            title = 'Test ebook'
+
+            def get_input_path(self):
+                return '/tmp/test.epub'
+
+        element_handler = Mock()
+        element_handler.get_merge_length.return_value = 0
+        element_handler.prepare_original.return_value = []
+        identity = SimpleNamespace(
+            value='cache-id', legacy_value='legacy-id',
+            source_sha256='source-sha', profile_sha256='profile-sha')
+        cache = Mock()
+        cache.is_fresh.return_value = True
+        cache.is_persistence.return_value = True
+        translator = Mock(
+            placeholder='placeholder', separator='separator', name='engine')
+        worker = PreparationWorker(SimpleNamespace(name='engine'), Ebook())
+
+        with patch.object(advanced, 'get_element_handler',
+                          return_value=element_handler), \
+                patch.object(advanced, 'get_translator',
+                             return_value=translator), \
+                patch.object(advanced, 'build_translation_cache_identity',
+                             return_value=identity), \
+                patch.object(advanced, 'get_cache', return_value=cache), \
+                patch.object(advanced, 'extract_item', return_value=[]):
+            self.assertEqual('cache-id', worker._perform_work())
+
+        cache.set_info.assert_any_call(
+            'quality_pipeline_version', str(QUALITY_PIPELINE_VERSION))
+
     def test_engine_usage_handoff_is_success_only_and_balances_counters(self):
         class Translator:
             def __init__(self, fail=False):

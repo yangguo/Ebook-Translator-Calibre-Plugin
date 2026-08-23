@@ -46,6 +46,7 @@ class TestFunction(unittest.TestCase):
             'glossary_path': None,
             'structural_repair_enabled': True,
             'structural_repair_attempts': 2,
+            'quality_warning_repair_enabled': True,
             'merge_enabled': False,
             'merge_length': 1800,
             'ebook_metadata': {},

@@ -14,6 +14,7 @@ from calibre.utils.localization import _  # type: ignore
 from . import EbookTranslator
 from .lib.utils import traceback_error
 from .lib.config import get_config
+from .lib.fingerprint import QUALITY_PIPELINE_VERSION
 from .lib.encodings import encoding_list
 from .lib.cache import Paragraph, get_cache
 from .lib.translation import (
@@ -128,7 +129,8 @@ class PreparationWorker(QObject):
             cache.set_info('merge_length', merge_length)
             cache.set_info('source_sha256', identity.source_sha256)
             cache.set_info('profile_sha256', identity.profile_sha256)
-            cache.set_info('quality_pipeline_version', '1')
+            cache.set_info(
+                'quality_pipeline_version', str(QUALITY_PIPELINE_VERSION))
             cache.set_info('cache_identity_version', '1')
             cache.set_info('plugin_version', EbookTranslator.__version__)
             cache.set_info('calibre_version', __version__)

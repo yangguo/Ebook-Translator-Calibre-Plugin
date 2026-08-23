@@ -463,6 +463,170 @@ class TestTranslation(unittest.TestCase):
         self.assertEqual([], paragraph.quality_flags)
         self.assertTrue(paragraph.quality_details['repaired'])
 
+    def test_structural_repair_keeps_terminology_instruction(self):
+        engine = Mock(free=True, supports_prompt_context=True)
+        engine.merge_enabled = True
+        engine.separator = '\n\n'
+        engine.name = 'Context Engine'
+        engine.get_target_lang.return_value = 'zh'
+        contexts = []
+
+        def capture(content, context):
+            contexts.append(context)
+            if len(contexts) == 1:
+                return 'Acme only'
+            return '[[[TRANSLATION]]]\nAcme\n\n第二段\n[[[/TRANSLATION]]]'
+
+        engine.translate_with_context.side_effect = capture
+        glossary = Glossary(Base.placeholder)
+        glossary.load_terms([('Acme', '艾克米', 'preferred', [], '')])
+        paragraph = Paragraph('id', 'hash', '', 'Acme\n\nsecond',
+                              translation='')
+        translation = Translation(engine, glossary)
+
+        translation.translate_paragraph(paragraph)
+
+        self.assertEqual(2, len(contexts))
+        self.assertTrue(contexts[1].system_suffix.startswith(
+            ' Translate terminology consistently: Acme -> 艾克米.'))
+        self.assertIn('segment_mismatch', contexts[1].system_suffix)
+        self.assertEqual('Acme\n\n第二段', paragraph.translation)
+        self.assertTrue(paragraph.quality_details['repaired'])
+
+    def test_paragraph_repairs_warning_findings_after_restore(self):
+        engine = Mock(free=True, supports_prompt_context=True)
+        engine.merge_enabled = False
+        engine.name = 'Context Engine'
+        engine.get_target_lang.return_value = 'zh'
+        engine.translate.return_value = '参见 https://other.test/x 与 30 元。'
+        engine.translate_with_context.return_value = (
+            '[[[TRANSLATION]]]\n参见 https://example.test/x 与 25 元。'
+            '\n[[[/TRANSLATION]]]')
+        glossary = Glossary(Base.placeholder)
+        paragraph = Paragraph('id', 'hash', '',
+                              'See https://example.test/x for 25 yuan.',
+                              translation='')
+        translation = Translation(engine, glossary)
+
+        translation.translate_paragraph(paragraph)
+
+        self.assertEqual('参见 https://example.test/x 与 25 元。',
+                         paragraph.translation)
+        self.assertEqual([], paragraph.quality_flags)
+        self.assertEqual('clean', paragraph.review_state)
+        self.assertTrue(paragraph.quality_details['repaired'])
+        self.assertEqual(
+            [], paragraph.quality_details[
+                'warning_repair_attempts'][0]['findings'])
+
+    def test_paragraph_rejects_warning_repair_that_loses_glossary_term(self):
+        engine = Mock(free=True, supports_prompt_context=True)
+        engine.merge_enabled = False
+        engine.name = 'Context Engine'
+        engine.get_target_lang.return_value = 'zh'
+        engine.translate.return_value = '{{id_000000}} 有 30 人。'
+        engine.translate_with_context.return_value = (
+            '[[[TRANSLATION]]]\n有 25 人。\n[[[/TRANSLATION]]]')
+        glossary = Glossary(Base.placeholder)
+        glossary.load_terms([('Acme', '艾克米', 'exact', [], '')])
+        paragraph = Paragraph(
+            'id', 'hash', '', 'Acme has 25 people.', translation='')
+        translation = Translation(engine, glossary)
+
+        translation.translate_paragraph(paragraph)
+
+        self.assertEqual('艾克米 有 30 人。', paragraph.translation)
+        self.assertIn('number_mismatch', paragraph.quality_flags)
+        self.assertEqual('needs_review', paragraph.review_state)
+
+    def test_paragraph_repairs_warning_and_preserves_glossary_term(self):
+        engine = Mock(free=True, supports_prompt_context=True)
+        engine.merge_enabled = False
+        engine.name = 'Context Engine'
+        engine.get_target_lang.return_value = 'zh'
+        engine.translate.return_value = '{{id_000000}} 有 30 人。'
+        engine.translate_with_context.return_value = (
+            '[[[TRANSLATION]]]\n{{id_000000}} 有 25 人。\n[[[/TRANSLATION]]]')
+        glossary = Glossary(Base.placeholder)
+        glossary.load_terms([('Acme', '艾克米', 'exact', [], '')])
+        paragraph = Paragraph(
+            'id', 'hash', '', 'Acme has 25 people.', translation='')
+        translation = Translation(engine, glossary)
+
+        translation.translate_paragraph(paragraph)
+
+        self.assertEqual('艾克米 有 25 人。', paragraph.translation)
+        self.assertEqual([], paragraph.quality_flags)
+        self.assertTrue(paragraph.quality_details['repaired'])
+
+    def test_warning_repair_keeps_terminology_instruction(self):
+        engine = Mock(free=True, supports_prompt_context=True)
+        engine.merge_enabled = False
+        engine.name = 'Context Engine'
+        engine.get_target_lang.return_value = 'zh'
+        engine.translate.return_value = 'Acme 有 30 人。'
+        contexts = []
+
+        def capture(content, context):
+            contexts.append(context)
+            if len(contexts) == 1:
+                return 'Acme 有 30 人。'
+            return '[[[TRANSLATION]]]\nAcme 有 25 人。\n[[[/TRANSLATION]]]'
+
+        engine.translate_with_context.side_effect = capture
+        glossary = Glossary(Base.placeholder)
+        glossary.load_terms([('Acme', '艾克米', 'preferred', [], '')])
+        paragraph = Paragraph(
+            'id', 'hash', '', 'Acme has 25 people.', translation='')
+        translation = Translation(engine, glossary)
+
+        translation.translate_paragraph(paragraph)
+
+        self.assertEqual(2, len(contexts))
+        self.assertIn(
+            'Translate terminology consistently', contexts[1].system_suffix)
+        self.assertIn('number_mismatch', contexts[1].system_suffix)
+        self.assertEqual('Acme 有 25 人。', paragraph.translation)
+        self.assertTrue(paragraph.quality_details['repaired'])
+
+    def test_paragraph_skips_warning_repair_when_disabled(self):
+        engine = Mock(free=True, supports_prompt_context=True)
+        engine.merge_enabled = False
+        engine.name = 'Context Engine'
+        engine.get_target_lang.return_value = 'zh'
+        engine.translate.return_value = '参见 https://other.test/x 与 30 元。'
+        glossary = Glossary(Base.placeholder)
+        paragraph = Paragraph('id', 'hash', '',
+                              'See https://example.test/x for 25 yuan.',
+                              translation='')
+        translation = Translation(
+            engine, glossary, warning_repair_enabled=False)
+
+        translation.translate_paragraph(paragraph)
+
+        engine.translate_with_context.assert_not_called()
+        self.assertIn('number_mismatch', paragraph.quality_flags)
+        self.assertIn('url_mismatch', paragraph.quality_flags)
+        self.assertFalse(paragraph.quality_details['repaired'])
+
+    def test_paragraph_skips_warning_repair_without_prompt_support(self):
+        engine = Mock(free=True, supports_prompt_context=False)
+        engine.merge_enabled = False
+        engine.name = 'Plain Engine'
+        engine.get_target_lang.return_value = 'zh'
+        engine.translate.return_value = '参见 https://other.test/x 与 30 元。'
+        glossary = Glossary(Base.placeholder)
+        paragraph = Paragraph('id', 'hash', '',
+                              'See https://example.test/x for 25 yuan.',
+                              translation='')
+        translation = Translation(engine, glossary)
+
+        translation.translate_paragraph(paragraph)
+
+        self.assertEqual(1, engine.translate.call_count)
+        self.assertIn('number_mismatch', paragraph.quality_flags)
+        self.assertIn('url_mismatch', paragraph.quality_flags)
+
     def test_quality_summary_counts_review_and_repaired_outcomes(self):
         paragraphs = [
             SimpleNamespace(quality_flags=[], quality_details={}),

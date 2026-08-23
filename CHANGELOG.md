@@ -1,3 +1,14 @@
+## v2.6.7
+
+- Add bounded automatic retries for URL and number quality warnings, keeping
+  glossary terminology context for both structural and warning repairs.
+- Reduce false review warnings from CJK numeric formatting and URL wrappers,
+  without hiding unwrapped terminal URL characters; align cache diagnostics
+  with the current quality-pipeline version.
+- Sanitize malformed repair markers before writing or reusing translations.
+
+---
+
 ## v2.6.6
 
 - Sync the Microsoft Edge (Free) engine with upstream: switch to the

@@ -7,8 +7,10 @@ from ..engines.base import PromptContext
 _REPAIR_RESPONSE = re.compile(
     r'\A\[\[\[TRANSLATION\]\]\]\n?(.*?)\n?\[\[\[/TRANSLATION\]\]\]\Z',
     re.DOTALL)
+_REPAIR_OPENING = re.compile(r'\A\[\[\[TRANSLATION\]{2,3}')
+_REPAIR_CLOSING = re.compile(r'\[\[\[/TRANSLATION\]{2,3}\s*\Z')
 _REPAIR_MARKER_LINE = re.compile(
-    r'^\s*\[\[\[/?TRANSLATION\]\]\]\s*$', re.MULTILINE)
+    r'^\s*\[\[\[/?TRANSLATION\]{2,3}\s*$', re.MULTILINE)
 
 
 def parse_repair_response(response):
@@ -29,12 +31,16 @@ def strip_repair_markers(response):
     if not isinstance(response, str):
         return response
     translation = response.strip()
-    opening = '[[[TRANSLATION]]]'
-    closing = '[[[/TRANSLATION]]]'
-    while translation.startswith(opening):
-        translation = translation[len(opening):].lstrip()
-    while translation.endswith(closing):
-        translation = translation[:-len(closing)].rstrip()
+    while True:
+        match = _REPAIR_OPENING.match(translation)
+        if match is None:
+            break
+        translation = translation[match.end():].lstrip()
+    while True:
+        match = _REPAIR_CLOSING.search(translation)
+        if match is None:
+            break
+        translation = translation[:match.start()].rstrip()
     return _REPAIR_MARKER_LINE.sub('', translation).strip()
 
 
@@ -54,13 +60,18 @@ class RepairResult:
     repaired: bool
 
 
+def _repair_content(source, candidate):
+    return 'Source:\n{}\n\nCandidate:\n{}'.format(source, candidate)
+
+
 class StructuralRepairer:
     def __init__(self, validator, policy=None):
         self.validator = validator
         self.policy = policy or RepairPolicy()
 
     def repair(self, source, candidate, report, translate, separator=None,
-               placeholder_pattern=None, cancelled=None, token_reached=None):
+               placeholder_pattern=None, cancelled=None, token_reached=None,
+               system_prefix=''):
         """Try to remove *all* structural failures without changing the fallback.
 
         ``translate`` receives repair content and a request-local PromptContext.
@@ -76,8 +87,9 @@ class StructuralRepairer:
         for attempt in range(self.policy.attempts):
             if cancelled() or token_reached():
                 break
-            context = PromptContext(system_suffix=self._instruction(
-                source, current, report, separator))
+            context = PromptContext(system_suffix=(system_prefix or '') +
+                                    self._instruction(
+                                        source, current, report, separator))
             try:
                 response = translate(self._content(source, current), context)
             except Exception as error:
@@ -123,4 +135,79 @@ class StructuralRepairer:
                 ', '.join(item.code for item in report.blocking)))
 
     def _content(self, source, candidate):
-        return 'Source:\n{}\n\nCandidate:\n{}'.format(source, candidate)
+        return _repair_content(source, candidate)
+
+
+class WarningRepairer:
+    """Retries objective final-warning findings (URL and number mismatches).
+
+    The retried translation replaces the candidate only when it resolves
+    every targeted finding without introducing any new finding; otherwise
+    the original candidate is kept as-is.
+    """
+
+    target_codes = frozenset({'url_mismatch', 'number_mismatch'})
+
+    def __init__(self, validator, policy=None):
+        self.validator = validator
+        self.policy = policy or RepairPolicy()
+
+    def repair(self, source, candidate, report, translate,
+               prompt_source=None, cancelled=None, token_reached=None,
+               validate_candidate=None, system_prefix=''):
+        details = {'warning_repair_attempts': [], 'repaired': False}
+        codes = {item.code for item in report.warnings}
+        targets = codes & self.target_codes
+        if not targets or self.policy.attempts == 0:
+            return RepairResult(candidate, report, details, False)
+        cancelled = cancelled or (lambda: False)
+        token_reached = token_reached or (lambda: False)
+        prompt_source = source if prompt_source is None else prompt_source
+        for attempt in range(self.policy.attempts):
+            if cancelled() or token_reached():
+                break
+            context = PromptContext(
+                system_suffix=(system_prefix or '') + self._instruction(targets))
+            try:
+                response = translate(
+                    _repair_content(prompt_source, candidate), context)
+            except Exception as error:
+                self._record(details, attempt, targets, type(error).__name__)
+                continue
+            repaired = parse_repair_response(response)
+            if repaired is None and isinstance(response, str):
+                repaired = strip_repair_markers(response)
+            if not repaired or not repaired.strip():
+                self._record(details, attempt, targets, 'invalid_response')
+                continue
+            if validate_candidate is not None:
+                repaired = validate_candidate(repaired)
+                if not isinstance(repaired, str) or not repaired.strip():
+                    self._record(details, attempt, targets, 'invalid_structure')
+                    continue
+            repaired_report = self.validator.validate_final(source, repaired)
+            repaired_warnings = {item.code for item in repaired_report.warnings}
+            remaining = repaired_warnings & targets
+            self._record(details, attempt, remaining, None)
+            if not repaired_report.blocking \
+                    and not remaining and repaired_warnings <= codes:
+                details['repaired'] = True
+                return RepairResult(
+                    repaired.strip(), repaired_report, details, True)
+        return RepairResult(candidate, report, details, False)
+
+    def _record(self, details, attempt, findings, error):
+        entry = {
+            'attempt': attempt + 1,
+            'findings': sorted(findings),
+        }
+        if error is not None:
+            entry['error'] = error
+        details['warning_repair_attempts'].append(entry)
+
+    def _instruction(self, targets):
+        return (
+            ' Re-translate the source. Return exactly one '
+            '[[[TRANSLATION]]] block and no explanation. Preserve every '
+            'URL and every number exactly as written. Fix: {}.'.format(
+                ', '.join(sorted(targets))))

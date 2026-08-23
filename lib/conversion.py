@@ -18,6 +18,7 @@ from calibre.ebooks.metadata.meta import (  # type: ignore
 from .. import EbookTranslator
 
 from .config import get_config
+from .fingerprint import QUALITY_PIPELINE_VERSION
 from .utils import log, sep, open_path, open_file
 from .cache import get_cache
 from .element import (
@@ -232,7 +233,7 @@ def convert_item(
     cache.set_info('merge_length', merge_length)
     cache.set_info('source_sha256', identity.source_sha256)
     cache.set_info('profile_sha256', identity.profile_sha256)
-    cache.set_info('quality_pipeline_version', '1')
+    cache.set_info('quality_pipeline_version', str(QUALITY_PIPELINE_VERSION))
     cache.set_info('cache_identity_version', '1')
     cache.set_info('legacy_identity', identity.legacy_value)
     cache.set_info('plugin_version', EbookTranslator.__version__)

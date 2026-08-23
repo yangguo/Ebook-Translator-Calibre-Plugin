@@ -1,11 +1,13 @@
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable
 from unittest.mock import patch, Mock
 
-from ...lib.conversion import ConversionWorker, handle_translation
+from ...lib.conversion import ConversionWorker, convert_item, handle_translation
 from ...lib.ebook import Ebook
 from ...lib.exception import TranslationCanceled
+from ...lib.fingerprint import QUALITY_PIPELINE_VERSION
 
 
 module_name = 'calibre_plugins.ebook_translator.lib.conversion'
@@ -27,6 +29,38 @@ class TestHandleTranslation(unittest.TestCase):
 
         with self.assertRaises(TranslationCanceled):
             handle_translation(translation, [Mock()])
+
+
+class TestConvertItemCacheMetadata(unittest.TestCase):
+    def test_records_current_quality_pipeline_version(self):
+        translator = Mock(
+            placeholder='placeholder', separator='separator', name='engine',
+            concurrency_limit=1, request_interval=0, request_attempt=1,
+            request_timeout=30, token_limit=0)
+        translator.get_iso639_target_code.return_value = 'zh'
+        element_handler = Mock()
+        element_handler.get_merge_length.return_value = 0
+        element_handler.merge_length = 0
+        identity = SimpleNamespace(
+            value='cache-id', legacy_value='legacy-id',
+            source_sha256='source-sha', profile_sha256='profile-sha')
+        cache = Mock()
+        cache.is_persistence.return_value = True
+
+        with patch(module_name + '.get_translator', return_value=translator), \
+                patch(module_name + '.get_element_handler',
+                      return_value=element_handler), \
+                patch(module_name + '.build_translation_cache_identity',
+                      return_value=identity), \
+                patch(module_name + '.get_cache', return_value=cache), \
+                patch(module_name + '.get_translation', return_value=Mock()), \
+                patch(module_name + '.convert_book'):
+            convert_item(
+                'Title', '/input.epub', '/output.epub', 'English', 'Chinese',
+                False, False, 'epub', 'utf-8', 'ltr', Mock())
+
+        cache.set_info.assert_any_call(
+            'quality_pipeline_version', str(QUALITY_PIPELINE_VERSION))
 
 
 class TestConversionWorker(unittest.TestCase):

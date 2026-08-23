@@ -10,6 +10,7 @@ from .utils import uid
 _SENSITIVE_QUERY_TOKENS = (
     'api_key', 'apikey', 'authorization', 'credential', 'key', 'password',
     'secret', 'signature', 'token')
+QUALITY_PIPELINE_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -80,7 +81,7 @@ def build_cache_identity(input_path, profile, legacy_parts):
 def build_translation_profile(
         translator, fallback_translator, source_lang, target_lang,
         merge_length, encoding, glossary_path, refusal_keywords,
-        repair_enabled, repair_attempts):
+        repair_enabled, repair_attempts, warning_repair_enabled=True):
     glossary_sha256 = None
     if glossary_path:
         try:
@@ -100,5 +101,6 @@ def build_translation_profile(
         'refusal_keywords': list(refusal_keywords or []),
         'repair_enabled': bool(repair_enabled),
         'repair_attempts': int(repair_attempts),
-        'quality_pipeline_version': 1,
+        'warning_repair_enabled': bool(warning_repair_enabled),
+        'quality_pipeline_version': QUALITY_PIPELINE_VERSION,
     }

@@ -1219,13 +1219,31 @@ class TranslationSetting(QDialog):
             self.config.get('structural_repair_enabled'))
         self.structural_repair_attempts.setValue(
             self.config.get('structural_repair_attempts') or 2)
-        self.structural_repair_enabled.toggled.connect(
-            self.structural_repair_attempts.setEnabled)
-        self.structural_repair_attempts.setEnabled(
-            self.structural_repair_enabled.isChecked())
         repair_layout.addWidget(self.structural_repair_enabled)
         repair_layout.addWidget(QLabel(_('Attempts')))
         repair_layout.addWidget(self.structural_repair_attempts)
+        self.quality_warning_repair_enabled = QCheckBox(
+            _('Auto-retry URL and number warnings'))
+        self.quality_warning_repair_enabled.setToolTip(_(
+            'A URL or number mismatch can trigger up to two extra model '
+            'requests and consume additional tokens. The retry is kept only '
+            'when it '
+            'resolves the mismatch without introducing new findings.'))
+        self.quality_warning_repair_enabled.setChecked(
+            self.config.get('quality_warning_repair_enabled'))
+
+        # Both features share the attempts value, so keep the spinbox
+        # usable while either one is enabled.
+        def update_attempts_enabled():
+            self.structural_repair_attempts.setEnabled(
+                self.structural_repair_enabled.isChecked()
+                or self.quality_warning_repair_enabled.isChecked())
+        self.structural_repair_enabled.toggled.connect(
+            update_attempts_enabled)
+        self.quality_warning_repair_enabled.toggled.connect(
+            update_attempts_enabled)
+        update_attempts_enabled()
+        repair_layout.addWidget(self.quality_warning_repair_enabled)
         repair_layout.addStretch(1)
         layout.addWidget(repair_group)
 
@@ -1578,7 +1596,9 @@ class TranslationSetting(QDialog):
             self.config.update(glossary_path=glossary_path)
         self.config.update(
             structural_repair_enabled=self.structural_repair_enabled.isChecked(),
-            structural_repair_attempts=self.structural_repair_attempts.value())
+            structural_repair_attempts=self.structural_repair_attempts.value(),
+            quality_warning_repair_enabled=(
+                self.quality_warning_repair_enabled.isChecked()))
 
         # Priority rules
         rule_content = self.priority_rules.toPlainText()
