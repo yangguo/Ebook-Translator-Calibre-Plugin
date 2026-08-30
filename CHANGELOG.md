@@ -1,3 +1,16 @@
+## v2.6.8
+
+- Reduce review-only translation warnings through conservative semantic
+  comparison of equivalent numeric forms, including units, ranges, dates,
+  number words, and bounded CJK representations.
+- Preserve real mismatches by treating ambiguous bare `m` as metres, requiring
+  local context for million and exponent notation, and failing closed on
+  unsupported CJK large-number forms.
+- Reject provider safety-sentinel responses consistently across fresh,
+  streamed, fallback, and cached translations.
+
+---
+
 ## v2.6.7
 
 - Add bounded automatic retries for URL and number quality warnings, keeping

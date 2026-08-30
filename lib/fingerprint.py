@@ -10,7 +10,7 @@ from .utils import uid
 _SENSITIVE_QUERY_TOKENS = (
     'api_key', 'apikey', 'authorization', 'credential', 'key', 'password',
     'secret', 'signature', 'token')
-QUALITY_PIPELINE_VERSION = 2
+QUALITY_PIPELINE_VERSION = 5
 
 
 @dataclass(frozen=True)

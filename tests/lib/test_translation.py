@@ -171,6 +171,57 @@ class TestTranslation(unittest.TestCase):
         self.assertEqual('fallback result', result)
         fallback.translate.assert_called_once_with('text')
 
+    def test_translate_text_uses_fallback_for_provider_safety_sentinel(self):
+        fallback = Mock()
+        fallback.translate.return_value = 'fallback result'
+        self.translator.translate.return_value = '  User Safety: safe\n'
+        translation = Translation(
+            self.translator, self.glossary, fallback, ['cannot translate'])
+
+        result = translation.translate_text(0, 'text')
+
+        self.assertEqual('fallback result', result)
+        fallback.translate.assert_called_once_with('text')
+
+        fallback.reset_mock()
+        self.translator.translate.return_value = \
+            'The User Safety: safe label is part of this sentence.'
+
+        self.assertEqual(
+            'The User Safety: safe label is part of this sentence.',
+            translation.translate_text(0, 'text'))
+        fallback.translate.assert_not_called()
+
+    def test_translate_once_rejects_provider_safety_sentinel_without_fallback(self):
+        self.translator.translate.return_value = '  User Safety: safe\n'
+        translation = Translation(self.translator, self.glossary)
+
+        with self.assertRaises(TranslationRejected):
+            translation._translate_once('text')
+
+    def test_translate_once_rejects_streamed_provider_safety_sentinel_without_fallback(self):
+        self.translator.translate.return_value = (
+            chunk for chunk in ('User Safety: ', 'safe'))
+        translation = Translation(self.translator, self.glossary)
+
+        streamed, _ = translation._translate_once('text')
+
+        with self.assertRaises(TranslationRejected):
+            ''.join(streamed)
+
+    def test_translate_once_rejects_provider_safety_sentinel_from_fallback(self):
+        fallback = Mock()
+        self.translator.translate.return_value = \
+            'Sorry, I cannot translate this content.'
+        fallback.translate.return_value = 'User Safety: safe'
+        translation = Translation(
+            self.translator, self.glossary, fallback, ['cannot translate'])
+
+        with self.assertRaises(TranslationFailed):
+            translation._translate_once('text')
+
+        fallback.translate.assert_called_once_with('text')
+
     def test_translate_text_accepts_refusal_keyword_from_fallback(self):
         fallback = Mock()
         self.translator.translate.return_value = \
@@ -965,6 +1016,19 @@ class TestTranslation(unittest.TestCase):
         self.translation.translate_paragraph(self.paragraph)
 
         self.assertTrue(self.paragraph.is_cache)
+
+    def test_translate_paragraph_rejects_cached_provider_safety_sentinel(self):
+        self.paragraph.translation = ' User Safety: safe\n'
+        self.translator.translate.return_value = '你好世界'
+        self.glossary.restore.return_value = '你好世界'
+        self.translator.name = 'Google'
+        self.translator.get_target_lang.return_value = 'zh'
+
+        self.translation.translate_paragraph(self.paragraph)
+
+        self.assertEqual('你好世界', self.paragraph.translation)
+        self.assertFalse(self.paragraph.is_cache)
+        self.translator.translate.assert_called_once()
 
     def test_translate_paragraph_fresh(self):
         self.translation.set_fresh(True)

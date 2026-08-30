@@ -18,6 +18,9 @@ class ProfileEngine(Base):
 
 
 class TestFingerprint(unittest.TestCase):
+    def test_quality_pipeline_version_is_five(self):
+        self.assertEqual(5, QUALITY_PIPELINE_VERSION)
+
     def test_canonical_hash_ignores_mapping_order(self):
         self.assertEqual(
             canonical_sha256({'outer': {'b': 2, 'a': 1}, 'items': [3, 2]}),

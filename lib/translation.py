@@ -23,6 +23,9 @@ from .repair import (
     RepairPolicy, StructuralRepairer, WarningRepairer, strip_repair_markers)
 
 
+_PROVIDER_SAFETY_SENTINEL = 'user safety: safe'
+
+
 load_translations()  # type: ignore
 
 
@@ -149,8 +152,15 @@ class Translation:
             self.abort_count >= self.translator.max_error_count
 
     def _is_refusal(self, translation):
-        content = translation.casefold()
-        return any(keyword in content for keyword in self.refusal_keywords)
+        if not isinstance(translation, str):
+            return False
+        content = translation.casefold().strip()
+        return any(
+            keyword in content for keyword in self.refusal_keywords)
+
+    def _is_provider_safety_sentinel(self, translation):
+        return isinstance(translation, str) and \
+            translation.casefold().strip() == _PROVIDER_SAFETY_SENTINEL
 
     def _translate_with(self, translator, text, check_refusal=True,
                         context=None):
@@ -178,7 +188,8 @@ class Translation:
             if not translation or not translation.strip():
                 raise TranslationRejected(
                     _('The translation engine returned an empty result.'))
-            if check_refusal and self._is_refusal(translation):
+            if self._is_provider_safety_sentinel(translation) or \
+                    (check_refusal and self._is_refusal(translation)):
                 raise TranslationRejected(_(
                     'The translation engine refused to translate the content.'))
             return translation
@@ -192,6 +203,7 @@ class Translation:
     def _translate_once(self, text, context=None):
         if self.fallback_translator is None:
             translation = ''
+            usage_recorded = False
             try:
                 if context is not None and getattr(
                         self.translator, 'supports_prompt_context', False) is True:
@@ -201,15 +213,21 @@ class Translation:
                     translation = self.translator.translate(text)
                 if isinstance(translation, GeneratorType):
                     translation = self._track_stream_usage(
-                        translation, self.translator, text)
+                        translation, self.translator, text,
+                        reject_provider_safety_sentinel=True)
                 else:
                     self.record_token_usage(
                         self.translator, text, translation)
+                    usage_recorded = True
+                    if self._is_provider_safety_sentinel(translation):
+                        raise TranslationRejected(_(
+                            'The translation engine refused to translate the content.'))
                 return translation, self.translator
             except TranslationCanceled:
                 raise
             except Exception:
-                self.record_token_usage(self.translator, text, translation)
+                if not usage_recorded:
+                    self.record_token_usage(self.translator, text, translation)
                 raise
 
         try:
@@ -282,7 +300,9 @@ class Translation:
         translation, _ = self._translate_text(row, text, retry, interval)
         return translation
 
-    def _track_stream_usage(self, stream, translator, input_text):
+    def _track_stream_usage(
+            self, stream, translator, input_text,
+            reject_provider_safety_sentinel=False):
         def tracked():
             chunks = []
             try:
@@ -290,16 +310,22 @@ class Translation:
                     chunks.append(chunk)
                     yield chunk
             finally:
-                self.record_token_usage(
-                    translator, input_text, ''.join(chunks))
+                translation = ''.join(chunks)
+                self.record_token_usage(translator, input_text, translation)
+            if reject_provider_safety_sentinel and \
+                    self._is_provider_safety_sentinel(translation):
+                raise TranslationRejected(_(
+                    'The translation engine refused to translate the content.'))
         return tracked()
 
     def translate_paragraph(self, paragraph):
         if self.cancel_request() or self.token_usage['reached']:
             raise TranslationCanceled(_('Translation canceled.'))
         if paragraph.translation and not self.fresh:
-            paragraph.is_cache = True
-            return
+            if not self._is_provider_safety_sentinel(paragraph.translation):
+                paragraph.is_cache = True
+                return
+            paragraph.translation = ''
         self.streaming('')
         self.streaming(_('Translating...'))
         glossary_match = None
