@@ -1,3 +1,13 @@
+## v2.6.9
+
+- Preserve explicit provider content-filter and refusal errors through the
+  engine request layer so the configured fallback engine is used after the
+  primary engine refuses a passage.
+- Add regression coverage for non-streaming OpenAI-compatible responses and
+  the complete primary-to-fallback translation path.
+
+---
+
 ## v2.6.8
 
 - Reduce review-only translation warnings through conservative semantic

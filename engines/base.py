@@ -11,7 +11,8 @@ from calibre.utils.localization import _, lang_as_iso639_1  # type: ignore
 
 from ..lib.utils import log, traceback_error, request, socks_proxy
 from ..lib.fingerprint import sanitize_endpoint
-from ..lib.exception import UnexpectedResult, UnsupportedPromptContext
+from ..lib.exception import (
+    TranslationRejected, UnexpectedResult, UnsupportedPromptContext)
 from ..lib.token_usage import TokenUsage, token_estimate
 
 from .languages import lang_directionality
@@ -268,6 +269,8 @@ class Base:
                     params['proxy_uri'] = self.proxy_uri
                 response = request(**params)
             return self.get_result(response)
+        except TranslationRejected:
+            raise
         except Exception as e:
             # Combine the error messages for investigation.
             error_message = traceback_error() + '\n\n' + str(e)

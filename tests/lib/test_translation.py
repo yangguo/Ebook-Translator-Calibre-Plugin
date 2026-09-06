@@ -1,3 +1,4 @@
+import json
 import unittest
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -14,6 +15,7 @@ from ...lib.exception import (
     TranslationRejected)
 from ...lib.cache import Paragraph
 from ...engines.base import Base
+from ...engines.openai import ChatgptTranslate
 from ...engines.anthropic import ClaudeTranslate
 from ...engines.deepl import DeeplTranslate
 
@@ -146,6 +148,26 @@ class TestTranslation(unittest.TestCase):
 
         self.assertEqual('fallback result', result)
         self.assertIs(fallback, engine)
+
+    @patch('calibre_plugins.ebook_translator.engines.base.request')
+    def test_non_stream_content_filter_uses_fallback_end_to_end(
+            self, mock_request):
+        ChatgptTranslate.set_config({'api_keys': ['a'], 'stream': False})
+        primary = ChatgptTranslate()
+        primary.set_source_lang('English')
+        primary.set_target_lang('Chinese')
+        fallback = Mock(free=True)
+        fallback.translate.return_value = '备用引擎译文'
+        translation = Translation(primary, self.glossary, fallback)
+        mock_request.return_value = json.dumps({
+            'choices': [{'finish_reason': 'content_filter',
+                         'message': {'content': ''}}]})
+
+        result, engine = translation._translate_once('Sensitive source text')
+
+        self.assertEqual('备用引擎译文', result)
+        self.assertIs(fallback, engine)
+        fallback.translate.assert_called_once_with('Sensitive source text')
 
     def test_translate_text_uses_primary_result(self):
         fallback = Mock()

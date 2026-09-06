@@ -1359,6 +1359,19 @@ class TestOpenAIContentFilter(unittest.TestCase):
         with self.assertRaises(TranslationContentFiltered):
             list(translator.get_result(response))
 
+    @patch(module_name + '.base.request')
+    def test_non_stream_translate_preserves_content_filter(self, mock_request):
+        ChatgptTranslate.set_config({'api_keys': ['a'], 'stream': False})
+        translator = ChatgptTranslate()
+        translator.set_source_lang('English')
+        translator.set_target_lang('Chinese')
+        mock_request.return_value = json.dumps({
+            'choices': [{'finish_reason': 'content_filter',
+                         'message': {'content': ''}}]})
+
+        with self.assertRaises(TranslationContentFiltered):
+            translator.translate('Sensitive source text')
+
 
 class TestFunction(unittest.TestCase):
     def test_create_engine_template(self):
