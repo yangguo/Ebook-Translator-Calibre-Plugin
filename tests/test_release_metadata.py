@@ -82,7 +82,7 @@ class TestReleaseMetadata(unittest.TestCase):
                 for target in node.targets)
         )
 
-        self.assertEqual(ast.literal_eval(version), (2, 6, 9))
+        self.assertEqual(ast.literal_eval(version), (2, 6, 10))
 
     def test_release_workflow_archives_head_and_publishes_checksum(self):
         workflow = (ROOT / '.github/workflows/stable-release.yml').read_text(

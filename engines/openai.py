@@ -3,7 +3,6 @@ import json
 import uuid
 from typing import Any
 from urllib.parse import urlsplit
-from http.client import IncompleteRead
 
 from mechanize._response import response_seek_wrapper as Response
 from calibre.utils.localization import _  # type: ignore
@@ -18,6 +17,46 @@ from .languages import google
 
 
 load_translations()  # type: ignore
+
+
+def sanitize_extra_headers(extra_headers):
+    if not isinstance(extra_headers, dict):
+        return {}
+    sanitized = {}
+    for name, value in extra_headers.items():
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if not isinstance(value, str) or not value.strip():
+            continue
+        sanitized[name.strip()] = value.strip()
+    return sanitized
+
+
+def parse_extra_headers(text):
+    """Parse `Name: value` lines into a dict; ignore malformed lines."""
+    if not isinstance(text, str):
+        return {}
+    headers = {}
+    for line in text.splitlines():
+        if ':' not in line:
+            continue
+        name, _, value = line.partition(':')
+        name, value = name.strip(), value.strip()
+        if not name or not value:
+            continue
+        headers[name] = value
+    return headers
+
+
+def format_extra_headers(extra_headers):
+    """Format an extra-headers dict as `Name: value` lines."""
+    if not isinstance(extra_headers, dict):
+        return ''
+    return '\n'.join(
+        '%s: %s' % (name.strip(), value.strip())
+        for name, value in extra_headers.items()
+        if isinstance(name, str) and name.strip()
+        and isinstance(value, str) and value.strip())
 
 
 class ChatgptTranslate(GenAI):
@@ -59,6 +98,8 @@ class ChatgptTranslate(GenAI):
     def __init__(self):
         super().__init__()
         self.endpoint = self.config.get('endpoint', self.endpoint)
+        self.extra_headers = sanitize_extra_headers(
+            self.config.get('extra_headers'))
         self.prompt = self.config.get('prompt', self.prompt)
         self.sampling = self.config.get('sampling', self.sampling)
         self.temperature = self.config.get('temperature', self.temperature)
@@ -87,11 +128,13 @@ class ChatgptTranslate(GenAI):
         return context.apply(prompt) if context is not None else prompt
 
     def get_headers(self):
-        return {
+        headers = {
             'Content-Type': 'application/json',
             'Authorization': 'Bearer %s' % self.api_key,
             'User-Agent': 'Ebook-Translator/%s' % EbookTranslator.__version__
         }
+        headers.update(self.extra_headers)
+        return headers
 
     def get_body(self, text, context=None):
         body: dict[str, Any] = {
@@ -151,17 +194,20 @@ class ChatgptTranslate(GenAI):
     def _parse_stream(self, response):
         while True:
             try:
-                line = response.readline().decode('utf-8').strip()
-            except IncompleteRead:
-                continue
+                raw = response.readline()
+                line = raw.decode('utf-8').strip()
             except Exception as e:
                 raise Exception(
                     _('Can not parse returned response. Raw data: {}')
                     .format(str(e)))
+            # readline() returns b'' forever once the server closes the
+            # stream, so stop here even without an end marker.
+            if not raw:
+                break
             if not line:
                 continue
             if line.startswith('data:'):
-                chunk = line.split('data: ')[1]
+                chunk = line.split('data:', 1)[1].strip()
                 if chunk == '[DONE]':
                     break
                 try:

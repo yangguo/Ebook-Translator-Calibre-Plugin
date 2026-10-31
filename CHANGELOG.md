@@ -1,3 +1,21 @@
+## v2.6.10
+
+- Support per-engine custom `extra_headers` for OpenAI-compatible endpoints
+  (e.g. `x-opencode-session` required by opencode gateways), configurable in
+  the engine settings UI without affecting other engines when unconfigured.
+- Harden streamed translation parsing: tolerate SSE lines without a space
+  after `data:`, and stop cleanly when the server closes the stream without
+  an end marker instead of spinning on empty reads.
+- Match API-key error codes as whole tokens so transient errors containing
+  digits inside request IDs no longer trigger key rotation.
+- Share the SOCKS5 socket patch across concurrent requests so the first
+  finishing request no longer restores the socket while others connect.
+- Skip sampling parameters for newer Claude models that reject them, and
+  update default models for Gemini (`gemini-3.5-flash-lite`) and DeepSeek
+  (`deepseek-v4-flash`, replacing the retired `deepseek-chat`).
+
+---
+
 ## v2.6.9
 
 - Preserve explicit provider content-filter and refusal errors through the

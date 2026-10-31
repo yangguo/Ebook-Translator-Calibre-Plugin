@@ -21,6 +21,7 @@ from .lib.glossary import Glossary, GlossaryError
 from .engines import (
     builtin_engines, GeminiTranslate, ChatgptTranslate, AzureChatgptTranslate)
 from .engines.base import Base
+from .engines.openai import format_extra_headers, parse_extra_headers
 from .engines.genai import GenAI
 from .engines.custom import CustomTranslate
 from .components import (
@@ -614,6 +615,11 @@ class TranslationSetting(QDialog):
         genai_layout.addRow(_('Prompt'), self.genai_prompt)
         self.genai_endpoint = QLineEdit()
         genai_layout.addRow(_('Endpoint'), self.genai_endpoint)
+        self.genai_extra_headers = QPlainTextEdit()
+        self.genai_extra_headers.setFixedHeight(60)
+        self.genai_extra_headers.setPlaceholderText(
+            'X-Custom-Header: value\nX-Another-Header: value')
+        genai_layout.addRow(_('Extra headers'), self.genai_extra_headers)
 
         genai_model = QWidget()
         genai_model_layout = QHBoxLayout(genai_model)
@@ -788,6 +794,17 @@ class TranslationSetting(QDialog):
             self.genai_endpoint.setText(
                 config.get('endpoint', self.current_engine.endpoint))
             self.genai_endpoint.setCursorPosition(0)
+            # Extra headers
+            is_openai_compatible = issubclass(
+                self.current_engine, ChatgptTranslate) \
+                and not issubclass(
+                    self.current_engine, AzureChatgptTranslate)
+            genai_layout.labelForField(
+                self.genai_extra_headers).setVisible(is_openai_compatible)
+            self.genai_extra_headers.setVisible(is_openai_compatible)
+            if is_openai_compatible:
+                self.genai_extra_headers.setPlainText(format_extra_headers(
+                    config.get('extra_headers', {})))
             # Models
             if issubclass(self.current_engine, AzureChatgptTranslate):
                 genai_model_list.clear()
@@ -1515,6 +1532,15 @@ class TranslationSetting(QDialog):
                     del config['endpoint']
                 if endpoint and endpoint != self.current_engine.endpoint:
                     config.update(endpoint=endpoint)
+            if issubclass(self.current_engine, ChatgptTranslate) \
+                    and not issubclass(
+                        self.current_engine, AzureChatgptTranslate):
+                extra_headers = parse_extra_headers(
+                    self.genai_extra_headers.toPlainText())
+                if 'extra_headers' in config:
+                    del config['extra_headers']
+                if extra_headers:
+                    config.update(extra_headers=extra_headers)
         # Preferred Language
         source_lang = self.source_lang.currentText()
         if 'source_lang' in config:

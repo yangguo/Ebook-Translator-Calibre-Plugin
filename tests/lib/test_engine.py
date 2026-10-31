@@ -3,6 +3,7 @@ import re
 import json
 import unittest
 from pathlib import Path
+from http.client import IncompleteRead
 from types import GeneratorType
 from unittest.mock import patch, Mock
 
@@ -15,7 +16,9 @@ from ...engines.base import Base
 from ...lib.exception import UnexpectedResult, UnsupportedModel
 from ...engines.genai import GenAI
 from ...engines.deepl import DeeplTranslate
-from ...engines.openai import ChatgptTranslate, ChatgptBatchTranslate
+from ...engines.openai import (
+    ChatgptTranslate, ChatgptBatchTranslate, format_extra_headers,
+    parse_extra_headers)
 from ...engines.microsoft import AzureChatgptTranslate
 from ...engines.anthropic import ClaudeTranslate
 from ...engines.google import GeminiTranslate
@@ -27,6 +30,25 @@ from ...engines.custom import (
 
 
 module_name = 'calibre_plugins.ebook_translator.engines'
+
+
+def stream_response(lines):
+    """Mimic readline() of a closed stream: return b'' after the last line,
+    and fail instead of spinning if the parser keeps reading."""
+    lines = list(lines)
+    eof_reads = []
+
+    def readline():
+        if lines:
+            return lines.pop(0)
+        eof_reads.append(None)
+        if len(eof_reads) > 10:
+            raise AssertionError('readline() called repeatedly after EOF')
+        return b''
+
+    response = Mock()
+    response.readline.side_effect = readline
+    return response
 
 
 class MockEngine(Base):
@@ -235,6 +257,17 @@ class TestBase(unittest.TestCase):
         self.translator.api_keys = ['a']
         self.translator.api_key_errors = ['error']
         self.assertTrue(self.translator.need_swap_api_key('test error'))
+
+    def test_match_error(self):
+        self.translator.api_key_errors = ['401', 'quota']
+        self.assertTrue(self.translator.match_error(
+            'HTTP Error 401: Unauthorized'))
+        self.assertTrue(self.translator.match_error(
+            '{"code": "insufficient_quota"}'))
+        # A transient error that only contains "401" inside an ID or number.
+        self.assertFalse(self.translator.match_error(
+            'HTTP Error 529: Overloaded {"request_id": "req_0140118xyz"}'))
+        self.assertFalse(self.translator.match_error('Retry after 14012 ms'))
 
     @patch(module_name + '.base.os.path.isfile')
     def test_get_external_program(self, mock_os_path_isfile):
@@ -575,6 +608,74 @@ class TestChatgptTranslate(unittest.TestCase):
 
         self.assertNotIn('stream_options', body)
 
+    def test_default_headers_have_no_extra_headers(self):
+        headers = self.translator.get_headers()
+
+        self.assertEqual(
+            {
+                'Content-Type': 'application/json',
+                'Authorization': 'Bearer a',
+                'User-Agent': headers.get('User-Agent'),
+            },
+            headers)
+
+    def test_extra_headers_are_merged_into_request_headers(self):
+        ChatgptTranslate.set_config({
+            'api_keys': ['a'],
+            'extra_headers': {'x-opencode-session': 'test-session-id'},
+        })
+        translator = ChatgptTranslate()
+        translator.set_source_lang('English')
+        translator.set_target_lang('Chinese')
+
+        headers = translator.get_headers()
+
+        self.assertEqual('test-session-id', headers.get('x-opencode-session'))
+        self.assertEqual('Bearer a', headers.get('Authorization'))
+        self.assertEqual('application/json', headers.get('Content-Type'))
+
+    def test_invalid_extra_headers_are_ignored(self):
+        ChatgptTranslate.set_config({
+            'api_keys': ['a'],
+            'extra_headers': {
+                'x-opencode-session': 'test-session-id',
+                '': 'empty-name',
+                'x-empty-value': '  ',
+            },
+        })
+        translator = ChatgptTranslate()
+        translator.set_source_lang('English')
+        translator.set_target_lang('Chinese')
+
+        headers = translator.get_headers()
+
+        self.assertEqual('test-session-id', headers.get('x-opencode-session'))
+        self.assertNotIn('', headers)
+        self.assertNotIn('x-empty-value', headers)
+
+    def test_parse_and_format_extra_headers_round_trip(self):
+        text = (
+            'x-opencode-session: test-session-id\n'
+            'malformed-line-without-colon\n'
+            'X-Empty-Value:   \n'
+            '  : empty-name\n'
+            'X-Custom: value: with colon')
+
+        parsed = parse_extra_headers(text)
+
+        self.assertEqual(
+            {
+                'x-opencode-session': 'test-session-id',
+                'X-Custom': 'value: with colon',
+            },
+            parsed)
+        self.assertEqual(
+            'x-opencode-session: test-session-id\n'
+            'X-Custom: value: with colon',
+            format_extra_headers(parsed))
+        self.assertEqual('', format_extra_headers(None))
+        self.assertEqual({}, parse_extra_headers(None))
+
     def test_get_body_without_stream(self):
         model = 'gpt-4o'
         self.translator.stream = False
@@ -622,6 +723,42 @@ class TestChatgptTranslate(unittest.TestCase):
             proxy_uri=None, raw_object=True)
         self.assertIsInstance(result, GeneratorType)
         self.assertEqual('你好世界！', ''.join(result))
+
+    @patch(module_name + '.openai.EbookTranslator')
+    @patch(module_name + '.base.request')
+    def test_translate_stream_without_data_space(
+            self, mock_request, mock_et):
+        # SSE lines may omit the space after "data:" (e.g. "data:{...}").
+        mock_et.__version__ = '1.0.0'
+        template = b'data:{"choices":[{"delta":{"content":"%b"}}]}'
+        mock_response = Mock()
+        mock_response.readline.side_effect = [
+            template % i.encode() for i in '你好世界！'] \
+            + ['data:[DONE]'.encode()]
+        mock_request.return_value = mock_response
+        result = self.translator.translate('Hello World!')
+
+        self.assertIsInstance(result, GeneratorType)
+        self.assertEqual('你好世界！', ''.join(result))
+
+    def test_parse_stream_without_done_marker(self):
+        response = stream_response([
+            b'data: {"choices":[{"delta":{"content":"\xe4\xbd\xa0"}}]}\n',
+            b'\n',
+            b'data: {"choices":[{"delta":{"content":"\xe5\xa5\xbd"}}]}\n'])
+        result = self.translator._parse_stream(response)
+
+        self.assertEqual('你好', ''.join(result))
+
+    def test_parse_stream_incomplete_read(self):
+        # A dropped connection must not be reported as a finished reply.
+        response = Mock()
+        response.readline.side_effect = [
+            IncompleteRead(b''), b'data: [DONE]\n']
+        result = self.translator._parse_stream(response)
+
+        with self.assertRaises(Exception):
+            ''.join(result)
 
     @patch(module_name + '.base.request')
     def test_translate_normal(self, mock_request):
@@ -1188,7 +1325,8 @@ event: message_stop
 data: {"type":"message_stop"}
 """
         mock_response = Mock()
-        mock_response.readline.side_effect = data_sample.encode().splitlines()
+        mock_response.readline.side_effect = \
+            data_sample.encode().splitlines(True)
         mock_request.return_value = mock_response
         url = 'https://api.anthropic.com/v1/messages'
         self.translator.endpoint = url
@@ -1200,6 +1338,36 @@ data: {"type":"message_stop"}
             proxy_uri=None, raw_object=True)
         self.assertIsInstance(result, GeneratorType)
         self.assertEqual('你好世界！', ''.join(result))
+
+    def test_get_body_without_sampling(self):
+        for model in (
+                'claude-opus-4-7', 'claude-opus-5-5', 'claude-sonnet-5',
+                'claude-haiku-5-5', 'claude-fable-5-1'):
+            with self.subTest(model=model):
+                self.translator.model = model
+                body = json.loads(self.translator.get_body('Hello World!'))
+                self.assertNotIn('top_k', body)
+                self.assertNotIn('temperature', body)
+
+    def test_get_body_with_sampling(self):
+        for model in (
+                'claude-3-7-sonnet-latest', 'claude-sonnet-4-20250514',
+                'claude-opus-4-6', 'claude-haiku-4-5'):
+            with self.subTest(model=model):
+                self.translator.model = model
+                body = json.loads(self.translator.get_body('Hello World!'))
+                self.assertEqual(1, body['top_k'])
+                self.assertEqual(1.0, body['temperature'])
+
+    def test_parse_stream_without_message_stop(self):
+        response = stream_response([
+            b'event: content_block_delta\n',
+            b'data: {"type":"content_block_delta","delta":{"text":"'
+            b'\xe4\xbd\xa0"}}\n',
+            b'\n'])
+        result = self.translator._parse_stream(response)
+
+        self.assertEqual('你', ''.join(result))
 
     def test_captures_nonstream_token_usage(self):
         self.translator.stream = False
@@ -1302,6 +1470,25 @@ class TestGeminiTranslate(unittest.TestCase):
         self.assertEqual((7, 2, 9, False), (
             usage.input_tokens, usage.output_tokens,
             usage.total_tokens, usage.estimated))
+
+
+class TestGeminiStream(unittest.TestCase):
+    def setUp(self):
+        GeminiTranslate.set_config({'api_keys': ['a']})
+        self.translator = GeminiTranslate()
+
+    def test_parse_stream_without_stop_reason(self):
+        # A reply cut off by MAX_TOKENS ends without the STOP finish reason.
+        template = (
+            b'data: {"candidates":[{"content":{"parts":[{"text":"%b"}]}%b}]}'
+            b'\n')
+        response = stream_response([
+            template % ('你'.encode(), b''), b'\n',
+            template % ('好'.encode(), b',"finishReason":"MAX_TOKENS"'),
+            b'\n'])
+        result = self.translator._parse_stream(response)
+
+        self.assertEqual('你好', ''.join(result))
 
 
 class TestPromptContext(unittest.TestCase):
