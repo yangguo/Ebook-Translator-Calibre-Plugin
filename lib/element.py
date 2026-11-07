@@ -251,8 +251,13 @@ class PageElement(Element):
             'xmlns%s="%s"' % ('' if name is None else ':' + name, value)
             for name, value in self.element.nsmap.items()
             if name != 'xmlns')
+        # Reserved fragments (notably SVGs) can carry the same illegal
+        # declaration, including when restored from existing cached text.
+        content = re.sub(
+            r'''\s+xmlns:xmlns\s*=\s*(?:"[^"]*"|'[^']*')''', '',
+            trim(content))
         new_element = etree.XML('<{0} {1}>{2}</{0}>'.format(
-            name, namespaces, trim(content)))
+            name, namespaces, content))
         # Preserve all attributes from the original element.
         if copy_attrs:
             for name, value in self.element.items():

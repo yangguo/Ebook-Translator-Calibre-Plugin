@@ -377,6 +377,31 @@ class TestTocElement(unittest.TestCase):
 
 
 class TestPageElement(unittest.TestCase):
+    def test_translation_preserves_svg_with_reserved_xmlns_prefix(self):
+        from calibre.ebooks.oeb.parse_utils import parse_html
+
+        root = parse_html(
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Original '
+            '<svg xmlns="http://www.w3.org/2000/svg" '
+            'xmlns:xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+            '<path d="M0 0 L24 24"/></svg></p></body></html>')
+        paragraph = root.find('.//x:p', namespaces=ns)
+        element = PageElement(paragraph, 'svg-prefix')
+        element.position = 'only'
+        element.placeholder = Base.placeholder
+        element.reserve_pattern = create_xpath(('svg',))
+        content = element.get_content()
+        self.assertIn('{{id_00000}}', content)
+        element.add_translation(content.replace('Original', '译文'))
+
+        result = root.find('.//x:p', namespaces=ns)
+        svg = next(node for node in result.iter()
+                   if etree.QName(node).localname == 'svg')
+        self.assertIsNotNone(svg)
+        self.assertEqual('0 0 24 24', svg.get('viewBox'))
+        self.assertEqual('M0 0 L24 24', svg[0].get('d'))
+        etree.fromstring(etree.tostring(result))
+
     def test_translation_ignores_reserved_xmlns_prefix(self):
         from calibre.ebooks.oeb.parse_utils import parse_html
 
