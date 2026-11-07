@@ -245,10 +245,12 @@ class PageElement(Element):
 
     def _create_new_element(
             self, name, content='', copy_attrs=True, excluding_attrs=[]):
-        # Copy the namespaces from the original namespaces to the new ones.
+        # Calibre's tolerant HTML parser can retain the illegal xmlns:xmlns
+        # declaration. Never copy that reserved prefix into strict XML.
         namespaces = ' '.join(
             'xmlns%s="%s"' % ('' if name is None else ':' + name, value)
-            for name, value in self.element.nsmap.items())
+            for name, value in self.element.nsmap.items()
+            if name != 'xmlns')
         new_element = etree.XML('<{0} {1}>{2}</{0}>'.format(
             name, namespaces, trim(content)))
         # Preserve all attributes from the original element.

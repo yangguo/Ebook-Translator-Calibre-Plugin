@@ -377,6 +377,26 @@ class TestTocElement(unittest.TestCase):
 
 
 class TestPageElement(unittest.TestCase):
+    def test_translation_ignores_reserved_xmlns_prefix(self):
+        from calibre.ebooks.oeb.parse_utils import parse_html
+
+        root = parse_html(
+            '<html xmlns="http://www.w3.org/1999/xhtml" '
+            'xmlns:xmlns="http://www.w3.org/2000/xmlns/" '
+            'xmlns:epub="http://www.idpf.org/2007/ops">'
+            '<body><p class="source">Original</p></body></html>')
+        paragraph = root.find('.//x:p', namespaces=ns)
+        self.assertIn('xmlns', paragraph.nsmap)
+        element = PageElement(paragraph, 'reserved-prefix')
+        translated = element._create_new_element('p', 'Translation<br/>Text')
+
+        self.assertEqual('Translation', translated.text)
+        self.assertEqual('source', translated.get('class'))
+        self.assertEqual('http://www.idpf.org/2007/ops',
+                         translated.nsmap['epub'])
+        self.assertNotIn('xmlns', translated.nsmap)
+        etree.fromstring(etree.tostring(translated))
+
     def setUp(self):
         self.xhtml = etree.XML(rb"""<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
