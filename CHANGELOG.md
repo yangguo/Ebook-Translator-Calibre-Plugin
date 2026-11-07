@@ -1,3 +1,16 @@
+## v2.6.11
+
+- Preserve repeated digits and underscores when polishing translations
+  (upstream #596).
+- Extract list items separately instead of merging entire lists into one
+  paragraph (upstream #627).
+- Bind batch settings to each row's own controls so changes to formats,
+  languages, encodings and direction do not affect other rows (upstream #627).
+- Omit illegal `xmlns:xmlns` declarations when creating translated elements
+  and restoring reserved SVG fragments, preventing EPUB export failures.
+
+---
+
 ## v2.6.10
 
 - Support per-engine custom `extra_headers` for OpenAI-compatible endpoints

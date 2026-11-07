@@ -377,6 +377,14 @@ class TestTocElement(unittest.TestCase):
 
 
 class TestPageElement(unittest.TestCase):
+    def test_translation_preserves_repeated_digits_and_underscores(self):
+        element = PageElement(etree.XML('<p/>'))
+        for text in ('100000000', '11111111', '0.0000001', '______'):
+            with self.subTest(text=text):
+                self.assertEqual(text, element._polish_translation(text))
+        self.assertEqual('aaaa', element._polish_translation('aaaaaaa'))
+        self.assertEqual('哈哈哈哈', element._polish_translation('哈哈哈哈哈哈'))
+
     def test_translation_preserves_svg_with_reserved_xmlns_prefix(self):
         from calibre.ebooks.oeb.parse_utils import parse_html
 
@@ -1169,6 +1177,24 @@ class TestExtraction(unittest.TestCase):
         elements = self.extraction.extract_elements('test', root, [])
         self.assertEqual(1, len(elements))
         self.assertEqual('div', elements[0].get_name())
+
+    def test_extract_elements_with_list_items(self):
+        xhtml = etree.XML(b"""<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en">
+<head><title>Document</title></head>
+<body><div><ul>
+<li><a>Politics</a><span></span></li>
+<li><a>Business</a><span></span></li>
+</ul></div></body>
+</html>""")
+        root = xhtml.find('.//x:body', namespaces=ns)
+        self.extraction.load_ignore_patterns()
+        elements = self.extraction.extract_elements('test', root, [])
+        self.assertEqual(2, len(elements))
+        self.assertEqual('li', elements[0].get_name())
+        self.assertEqual('Politics', elements[0].get_content())
+        self.assertEqual('Business', elements[1].get_content())
 
     def test_filter_content(self):
         def elements(markups):
