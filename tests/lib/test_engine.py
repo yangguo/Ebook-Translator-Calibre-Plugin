@@ -843,6 +843,24 @@ class TestChatgptTranslate(unittest.TestCase):
             usage.input_tokens, usage.output_tokens,
             usage.total_tokens, usage.estimated))
 
+    def test_match_error_distinguishes_insufficient_quota_from_rate_limit_quota(self):
+        self.assertTrue(self.translator.match_error('HTTP Error 401: Unauthorized'))
+        self.assertTrue(self.translator.match_error('unauthorized access'))
+        self.assertTrue(self.translator.match_error('{"code": "insufficient_quota"}'))
+        self.assertFalse(self.translator.match_error(
+            'HTTP Error 429: Too Many Requests - RPM quota exceeded'))
+
+    @patch(module_name + '.base.request')
+    def test_non_stream_null_message_content_raises_unexpected_result(
+            self, mock_request):
+        self.translator.stream = False
+        mock_request.return_value = json.dumps({
+            'choices': [{'finish_reason': 'length',
+                         'message': {'content': None}}]})
+
+        with self.assertRaises(UnexpectedResult):
+            self.translator.translate('Hello World!')
+
 
 class TestChatgptBatchTranslate(unittest.TestCase):
     def setUp(self):

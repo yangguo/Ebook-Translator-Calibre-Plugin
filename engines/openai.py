@@ -66,7 +66,7 @@ class ChatgptTranslate(GenAI):
     endpoint = 'https://api.openai.com/v1/chat/completions'
     # api_key_hint = 'sk-xxx...xxx'
     # https://help.openai.com/en/collections/3808446-api-error-codes-explained
-    api_key_errors = ['401', 'unauthorized', 'quota']
+    api_key_errors = ['401', 'unauthorized', 'insufficient_quota']
 
     concurrency_limit = 1
     request_interval = 20.0
@@ -169,7 +169,8 @@ class ChatgptTranslate(GenAI):
                     raise TranslationContentFiltered(
                         'The provider content filter blocked this translation.')
                 # Standard chat/completions format
-                if 'message' in choice and 'content' in choice['message']:
+                if 'message' in choice and \
+                        choice['message'].get('content') is not None:
                     return choice['message']['content']
                 # Alternative format (some nano models)
                 elif 'content' in choice:

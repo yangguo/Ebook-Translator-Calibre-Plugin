@@ -1021,6 +1021,134 @@ class TestTranslation(unittest.TestCase):
             call(5), call(10), call(15), call(20), call(25)])
         self.assertEqual(6, self.translation.abort_count)
 
+    @patch.object(Translation, 'need_stop', lambda self: False)
+    @patch(f'{module_name}.traceback_error')
+    @patch(f'{module_name}._monotonic')
+    @patch(f'{module_name}.time')
+    def test_translate_text_retries_rate_limit_even_when_match_error_is_true(
+            self, mock_time, mock_monotonic, mock_te):
+        now = [100.0]
+        mock_monotonic.side_effect = lambda: now[0]
+
+        def fake_sleep(seconds):
+            now[0] += seconds
+
+        mock_time.sleep.side_effect = fake_sleep
+        mock_te.return_value = 'traceback'
+        self.translator.request_attempt = 3
+        self.translator.match_error.return_value = True
+        self.translator.translate.side_effect = [
+            Exception('HTTP Error 429: Too Many Requests'),
+            Exception('RESOURCE_EXHAUSTED'),
+            'ok',
+        ]
+
+        result = self.translation.translate_text(0, 'text')
+
+        self.assertEqual('ok', result)
+        self.assertEqual(0, self.translation.abort_count)
+        mock_time.sleep.assert_has_calls([call(10), call(20)])
+
+        self.translator.translate.side_effect = Exception(
+            'HTTP Error 401: Unauthorized')
+        with self.assertRaises(TranslationCanceled):
+            self.translation.translate_text(0, 'text')
+
+        self.translator.translate.side_effect = Exception(
+            '{"code": "insufficient_quota"}')
+        with self.assertRaises(TranslationCanceled):
+            self.translation.translate_text(0, 'text')
+
+    @patch(f'{module_name}._monotonic')
+    @patch(f'{module_name}.time')
+    def test_concurrent_rate_limit_burst_retries_without_premature_cancel(
+            self, mock_time, mock_monotonic):
+        import threading
+        clock_lock = threading.Lock()
+        now = [100.0]
+
+        def fake_monotonic():
+            with clock_lock:
+                return now[0]
+
+        def fake_sleep(seconds):
+            with clock_lock:
+                now[0] += seconds
+
+        mock_monotonic.side_effect = fake_monotonic
+        mock_time.sleep.side_effect = fake_sleep
+
+        self.translator.free = True
+        self.translator.concurrency_limit = 0
+        self.translator.request_interval = 0.0
+        self.translator.request_attempt = 2
+        self.translator.max_error_count = 10
+        self.translator.merge_enabled = False
+        self.translator.placeholder = Base.placeholder
+        self.translator.name = 'Burst Engine'
+        self.translator.get_target_lang.return_value = 'zh'
+        self.translator.match_error.return_value = False
+        self.glossary.replace.side_effect = lambda text: text
+        self.glossary.restore.side_effect = lambda text: text
+
+        attempts = {}
+        lock = threading.Lock()
+
+        def flaky_translate(text):
+            with lock:
+                attempts[text] = attempts.get(text, 0) + 1
+                count = attempts[text]
+            if count == 1:
+                raise Exception('HTTP Error 429: Too Many Requests')
+            return f'zh:{text}'
+
+        self.translator.translate.side_effect = flaky_translate
+        paragraphs = [
+            Paragraph(f'id_{i}', f'hash_{i}', '', f'text_{i}', translation='')
+            for i in range(12)]
+        translation = Translation(self.translator, self.glossary)
+
+        completed = translation.handle(paragraphs)
+
+        self.assertTrue(completed)
+        self.assertTrue(all(p.error is None for p in paragraphs))
+        self.assertEqual(
+            [f'zh:text_{i}' for i in range(12)],
+            [p.translation for p in paragraphs])
+
+    @patch(f'{module_name}._monotonic')
+    @patch(f'{module_name}.time')
+    def test_warning_repair_waits_for_rate_limit_cooldown_before_retry(
+            self, mock_time, mock_monotonic):
+        now = [100.0]
+        mock_monotonic.side_effect = lambda: now[0]
+
+        def fake_sleep(seconds):
+            now[0] += seconds
+
+        mock_time.sleep.side_effect = fake_sleep
+
+        engine = Mock(free=True, supports_prompt_context=True)
+        engine.merge_enabled = False
+        engine.placeholder = Base.placeholder
+        engine.name = 'Context Engine'
+        engine.get_target_lang.return_value = 'zh'
+        engine.translate.return_value = '有 30 人。'
+        engine.translate_with_context.side_effect = [
+            Exception('HTTP Error 429: Too Many Requests (Retry-After: 5)'),
+            '[[[TRANSLATION]]]\n有 25 人。\n[[[/TRANSLATION]]]',
+        ]
+        glossary = Glossary(Base.placeholder)
+        paragraph = Paragraph(
+            'id', 'hash', '', 'There are 25 people.', translation='')
+        translation = Translation(engine, glossary)
+
+        translation.translate_paragraph(paragraph)
+
+        self.assertEqual('有 25 人。', paragraph.translation)
+        self.assertTrue(paragraph.quality_details['repaired'])
+        self.assertGreaterEqual(mock_time.sleep.call_count, 1)
+
     def test_translate_cancel_due_to_fatal_error(self):
         pass
 

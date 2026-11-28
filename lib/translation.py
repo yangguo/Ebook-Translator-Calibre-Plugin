@@ -1,5 +1,8 @@
+import re
 import time
 import json
+import threading
+from time import monotonic as _monotonic
 from types import GeneratorType
 
 from calibre.utils.localization import _  # type: ignore
@@ -24,6 +27,52 @@ from .repair import (
 
 
 _PROVIDER_SAFETY_SENTINEL = 'user safety: safe'
+_RATE_LIMIT_429_PATTERN = re.compile(r'(?<![A-Za-z0-9])429(?![A-Za-z0-9])')
+_RETRY_AFTER_HEADER_PATTERN = re.compile(
+    r'retry-after\s*:\s*(\d+(?:\.\d+)?)', re.IGNORECASE)
+_RETRY_AFTER_TEXT_PATTERN = re.compile(
+    r'retry\s+after\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?)\b',
+    re.IGNORECASE)
+_RATE_LIMIT_TERMS = (
+    'too many requests', 'rate_limit', 'rate limit', 'resource_exhausted',
+    'retry-after', 'overloaded')
+
+
+def _is_rate_limit_error(message):
+    if not isinstance(message, str) or not message:
+        return False
+    lowered = message.casefold()
+    if 'insufficient_quota' in lowered:
+        return False
+    return _RATE_LIMIT_429_PATTERN.search(message) is not None or any(
+        term in lowered for term in _RATE_LIMIT_TERMS)
+
+
+def _parse_retry_after(message):
+    if not isinstance(message, str) or not message:
+        return None
+    header_match = _RETRY_AFTER_HEADER_PATTERN.search(message)
+    if header_match is not None:
+        return min(60.0, max(1.0, float(header_match.group(1))))
+    text_match = _RETRY_AFTER_TEXT_PATTERN.search(message)
+    if text_match is not None:
+        value = float(text_match.group(1))
+        if text_match.group(2).casefold().startswith('ms') \
+                or text_match.group(2).casefold().startswith('millisecond'):
+            value /= 1000.0
+        return min(60.0, max(1.0, value))
+    return None
+
+
+def _compute_retry_delay(retry, current_interval, error_message):
+    next_interval = current_interval + 5
+    if not _is_rate_limit_error(error_message):
+        return next_interval
+    backoff = min(60, 10 * (2 ** (retry - 1)))
+    retry_after = _parse_retry_after(error_message)
+    return max(
+        next_interval, backoff,
+        int(round(retry_after)) if retry_after is not None else 0)
 
 
 load_translations()  # type: ignore
@@ -70,6 +119,9 @@ class Translation:
         self.total = 0
         self.progress_bar = ProgressBar()
         self.abort_count = 0
+        self._abort_lock = threading.Lock()
+        self._active_concurrency = 1
+        self._rate_limit_until = 0.0
         token_engines = [translator]
         if fallback_translator is not None:
             token_engines.append(fallback_translator)
@@ -148,8 +200,27 @@ class Translation:
 
     def need_stop(self):
         # Cancel the request if there are more than max continuous errors.
-        return self.translator.max_error_count > 0 and \
-            self.abort_count >= self.translator.max_error_count
+        try:
+            max_error_count = int(self.translator.max_error_count)
+        except (TypeError, ValueError):
+            return False
+        threshold = max_error_count * max(1, self._active_concurrency)
+        return max_error_count > 0 and self.abort_count >= threshold
+
+    def _record_rate_limit(self, delay):
+        with self._abort_lock:
+            self._rate_limit_until = max(
+                self._rate_limit_until, _monotonic() + max(0.0, float(delay)))
+
+    def _wait_for_rate_limit(self):
+        while True:
+            if self.cancel_request() or self.token_usage['reached']:
+                raise TranslationCanceled(_('Translation canceled.'))
+            with self._abort_lock:
+                remaining = self._rate_limit_until - _monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 1.0))
 
     def _is_refusal(self, translation):
         if not isinstance(translation, str):
@@ -263,11 +334,15 @@ class Translation:
         * https://ai.youdao.com/DOCSIRMA/html/trans/api/wbfy/index.html
         * https://api.fanyi.baidu.com/doc/21
         """
-        if self.cancel_request() or self.token_usage['reached']:
+        if self.cancel_request() or self.need_stop() \
+                or self.token_usage['reached']:
             raise TranslationCanceled(_('Translation canceled.'))
+        if retry == 0:
+            self._wait_for_rate_limit()
         try:
             translation, translator = self._translate_once(text, context)
-            self.abort_count = 0
+            with self._abort_lock:
+                self.abort_count = 0
             return translation, translator
         except TranslationCanceled:
             raise
@@ -275,12 +350,14 @@ class Translation:
             if self.cancel_request() or self.need_stop() \
                     or self.token_usage['reached']:
                 raise TranslationCanceled(_('Translation canceled.'))
-            self.abort_count += 1
+            with self._abort_lock:
+                self.abort_count += 1
             message = _('Failed to retrieve data from translate engine API.')
             if retry >= self.translator.request_attempt:
                 raise TranslationFailed('{}\n{}'.format(message, str(e)))
             retry += 1
-            interval += 5
+            error_text = str(e)
+            interval = _compute_retry_delay(retry, interval, error_text)
             # Logging any errors that occur during translation.
             logged_text = text[:200] + '...' if len(text) > 200 else text
             error_messages = [
@@ -291,8 +368,11 @@ class Translation:
             if row >= 0:
                 error_messages.insert(1, _('Row: {}').format(row))
             self.log('\n'.join(error_messages), True)
-            if self.translator.match_error(str(e)):
+            if self.translator.match_error(error_text) \
+                    and not _is_rate_limit_error(error_text):
                 raise TranslationCanceled(_('Translation canceled.'))
+            if _is_rate_limit_error(error_text):
+                self._record_rate_limit(interval)
             time.sleep(interval)
             return self._translate_text(row, text, retry, interval, context)
 
@@ -387,9 +467,7 @@ class Translation:
                 translator, 'supports_prompt_context', False) is True:
             repair = self.repairer.repair(
                 text, translation, structural,
-                lambda content, repair_context: self._translate_with(
-                    translator, content, check_refusal=False,
-                    context=repair_context),
+                self._repair_translator(translator),
                 separator=translator.separator if merge_enabled else None,
                 placeholder_pattern=placeholder[1],
                 cancelled=self.cancel_request,
@@ -455,12 +533,26 @@ class Translation:
             return None
         return self._restore_glossary(candidate, glossary_match)
 
+    def _repair_translator(self, translator):
+        """Run a repair request while respecting shared rate-limit backoff."""
+        def translate(content, context):
+            self._wait_for_rate_limit()
+            try:
+                return self._translate_with(
+                    translator, content, check_refusal=False, context=context)
+            except TranslationCanceled:
+                raise
+            except Exception as error:
+                error_text = str(error)
+                if _is_rate_limit_error(error_text):
+                    delay = _parse_retry_after(error_text) or 10.0
+                    self._record_rate_limit(delay)
+                raise
+        return translate
+
     def _warning_translator(self, translator):
         """Translate a warning retry before any glossary placeholders restore."""
-        def translate(content, context):
-            return self._translate_with(
-                translator, content, check_refusal=False, context=context)
-        return translate
+        return self._repair_translator(translator)
 
     def process_translation(self, paragraph):
         self.progress(
@@ -481,7 +573,7 @@ class Translation:
             message = _('Translation: {}')
             if paragraph.is_cache:
                 message = _('Translation (Cached): {}')
-            self.log(message.format(paragraph.translation.strip()))
+            self.log(message.format((paragraph.translation or '').strip()))
 
     def quality_summary(self, paragraphs):
         summary = {
@@ -533,7 +625,11 @@ class Translation:
             paragraphs, concurrency_limit,
             self.translate_paragraph, self.process_translation,
             self.translator.request_interval,
-            should_stop=lambda: self.token_usage['reached'])
+            should_stop=lambda: self.token_usage['reached'] or self.need_stop())
+        try:
+            self._active_concurrency = max(1, int(handler.concurrency_limit))
+        except (TypeError, ValueError):
+            self._active_concurrency = 1
         handler.handle()
 
         self.log(sep())

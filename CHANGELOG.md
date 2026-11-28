@@ -1,3 +1,20 @@
+## v2.6.12
+
+- Cap default worker concurrency to 4 when `concurrency_limit` is 0 so
+  request intervals and cancellation remain effective without stampeding
+  API gateways.
+- Preserve completed translations in `done_queue` on cancellation and fix
+  the concurrent `stopped_early` race in `Handler`.
+- Protect `abort_count` with a lock, scale the consecutive-error threshold
+  by active worker concurrency, and add HTTP 429 / `Retry-After` exponential
+  backoff with a shared cross-worker cooldown (also respected by structural
+  and warning repairs).
+- Narrow OpenAI `api_key_errors` from `quota` to `insufficient_quota` so
+  transient 429 rate-limit messages retry instead of cancelling, and treat
+  non-streaming `content: null` responses as retryable `UnexpectedResult`.
+
+---
+
 ## v2.6.11
 
 - Preserve repeated digits and underscores when polishing translations

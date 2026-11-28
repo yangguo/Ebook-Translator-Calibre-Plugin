@@ -7,6 +7,8 @@ from .exception import TranslationCanceled
 
 
 class Handler:
+    default_concurrency_limit = 4
+
     def __init__(self, paragraphs, concurrency_limit, translate_paragraph,
                  process_translation, request_interval, should_stop=None):
         self.queue = asyncio.Queue()
@@ -15,7 +17,11 @@ class Handler:
         for paragraph in paragraphs:
             self.queue.put_nowait(paragraph)
 
-        self.concurrency_limit = concurrency_limit or self.queue.qsize()
+        if concurrency_limit and concurrency_limit > 0:
+            self.concurrency_limit = concurrency_limit
+        else:
+            self.concurrency_limit = min(
+                self.queue.qsize(), self.default_concurrency_limit)
         self.translate_paragraph = translate_paragraph
         self.process_translation = process_translation
         self.request_interval = request_interval
@@ -32,7 +38,8 @@ class Handler:
                 self.done_queue.put_nowait(paragraph)
                 self.queue.task_done()
                 if self.should_stop():
-                    self.stopped_early = not self.queue.empty()
+                    self.stopped_early = (
+                        self.stopped_early or not self.queue.empty())
                     await self.done_queue.join()
                     await self.cancel_pending_tasks()
                     break
@@ -66,9 +73,6 @@ class Handler:
     async def cancel_tasks(self):
         self.queue.task_done()
         await self.cancel_pending_tasks()
-        while not self.done_queue.empty():
-            await self.done_queue.get()
-            self.done_queue.task_done()
 
     async def cancel_pending_tasks(self):
         while not self.queue.empty():
