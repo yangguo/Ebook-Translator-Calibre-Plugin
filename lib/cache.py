@@ -512,6 +512,7 @@ class TranslationCache:
             'CREATE TABLE IF NOT EXISTS info(key UNIQUE, value)')
         self.connection.commit()
         self._ensure_quality_schema()
+        self._file_identity = self._current_identity()
         paragraph_count = self.cursor.execute(
             'SELECT COUNT(*) FROM cache').fetchone()[0]
         self.fresh = not cache_existed or paragraph_count == 0
@@ -586,14 +587,80 @@ class TranslationCache:
         return names
 
     def _path(self, name):
-        if not os.path.exists(self.dir_path):
-            os.mkdir(self.dir_path)
+        os.makedirs(self.dir_path, exist_ok=True)
         cache_dir = self.cache_path
         if not self.is_persistence():
             cache_dir = self.temp_path
-        if not os.path.exists(cache_dir):
-            os.mkdir(cache_dir)
+        os.makedirs(cache_dir, exist_ok=True)
         return os.path.join(cache_dir, '%s.db' % name)
+
+    def _current_identity(self):
+        try:
+            metadata = os.stat(self.file_path)
+        except OSError:
+            return None
+        return (metadata.st_dev, metadata.st_ino)
+
+    def _database_moved(self, error=None):
+        if getattr(error, 'sqlite_errorcode', None) == 1032:
+            return True
+        current_identity = self._current_identity()
+        return (
+            current_identity is None
+            or current_identity != self._file_identity)
+
+    def _recover_moved_database(self):
+        cache_dir = os.path.dirname(self.file_path)
+        if cache_dir:
+            os.makedirs(cache_dir, exist_ok=True)
+        fd, staging = tempfile.mkstemp(
+            prefix=os.path.basename(self.file_path) + '.recover.',
+            dir=cache_dir or '.')
+        os.close(fd)
+        recovered_connection = None
+        try:
+            recovered_connection = sqlite3.connect(staging)
+            self.connection.backup(recovered_connection)
+            recovered_connection.close()
+            recovered_connection = None
+            os.replace(staging, self.file_path)
+        finally:
+            if recovered_connection is not None:
+                try:
+                    recovered_connection.close()
+                except sqlite3.DatabaseError:
+                    pass
+            if os.path.exists(staging):
+                try:
+                    os.unlink(staging)
+                except OSError:
+                    pass
+        try:
+            self.cursor.close()
+        except sqlite3.DatabaseError:
+            pass
+        try:
+            self.connection.close()
+        except sqlite3.DatabaseError:
+            pass
+        self.connection = sqlite3.connect(
+            self.file_path, check_same_thread=False)
+        self.cursor = self.connection.cursor()
+        self._file_identity = self._current_identity()
+
+    def _write(self, operation):
+        with self.lock:
+            try:
+                return operation()
+            except sqlite3.OperationalError as error:
+                try:
+                    self.connection.rollback()
+                except sqlite3.DatabaseError:
+                    pass
+                if not self._database_moved(error):
+                    raise
+                self._recover_moved_database()
+                return operation()
 
     def size(self):
         return os.path.getsize(self.file_path)
@@ -611,11 +678,13 @@ class TranslationCache:
         self.cache_only = cache_only
 
     def set_info(self, key, value):
-        self.cursor.execute(
-            'INSERT INTO info VALUES (?1, ?2) '
-            'ON CONFLICT (KEY) DO UPDATE SET value=excluded.value',
-            (key, value))
-        self.connection.commit()
+        def operation():
+            self.cursor.execute(
+                'INSERT INTO info VALUES (?1, ?2) '
+                'ON CONFLICT (KEY) DO UPDATE SET value=excluded.value',
+                (key, value))
+            self.connection.commit()
+        self._write(operation)
 
     def get_info(self, key):
         resource = self.cursor.execute(
@@ -624,15 +693,17 @@ class TranslationCache:
         return result[0] if result else None
 
     def del_info(self, key):
-        self.cursor.execute(
-            'DELETE FROM info WHERE key=?', (key,))
-        self.connection.commit()
+        def operation():
+            self.cursor.execute(
+                'DELETE FROM info WHERE key=?', (key,))
+            self.connection.commit()
+        self._write(operation)
 
     def save(self, original_group):
         if self.is_fresh():
             for original_unit in original_group:
                 self.add(*original_unit)
-            self.connection.commit()
+            self._write(lambda: self.connection.commit())
 
     def all(self):
         resource = self.cursor.execute('SELECT * FROM cache WHERE NOT ignored')
@@ -658,7 +729,8 @@ class TranslationCache:
     def set_quality(self, paragraph_id, flags, details, review_state):
         if not isinstance(flags, list) or not isinstance(details, dict):
             raise ValueError('Quality flags and details must be JSON values.')
-        with self.lock:
+
+        def operation():
             self.cursor.execute(
                 'INSERT INTO quality('
                 'paragraph_id, flags, details, review_state, updated_at) '
@@ -670,6 +742,7 @@ class TranslationCache:
                 (paragraph_id, json.dumps(flags, sort_keys=True),
                  json.dumps(details, sort_keys=True), review_state))
             self.connection.commit()
+        self._write(operation)
 
     def _apply_quality(self, paragraph):
         if paragraph.translation:
@@ -757,23 +830,29 @@ class TranslationCache:
         ids = ids if isinstance(ids, list) else [ids]
         data = ', '.join(['%s=?' % column for column in kwargs.keys()])
         placeholders = ', '.join(['?'] * len(ids))
-        self.cursor.execute(
-            'UPDATE cache SET %s WHERE id IN (%s)' % (data, placeholders),
-            tuple(list(kwargs.values()) + ids))
-        self.connection.commit()
+        values = tuple(list(kwargs.values()) + ids)
+
+        def operation():
+            self.cursor.execute(
+                'UPDATE cache SET %s WHERE id IN (%s)' % (data, placeholders),
+                values)
+            self.connection.commit()
+        self._write(operation)
 
     def ignore(self, ids):
         self.update(ids, ignored=True)
 
     def delete(self, ids):
         placeholders = ', '.join(['?'] * len(ids))
-        with self.lock:
+
+        def operation():
             self.cursor.execute(
                 'DELETE FROM quality WHERE paragraph_id IN (%s)' % placeholders,
                 tuple(ids))
             self.cursor.execute(
                 'DELETE FROM cache WHERE id IN (%s)' % placeholders, tuple(ids))
             self.connection.commit()
+        self._write(operation)
 
     def close(self):
         self.cursor.close()
@@ -805,7 +884,7 @@ class TranslationCache:
         return paragraphs
 
     def update_paragraph(self, paragraph):
-        with self.lock:
+        def operation():
             try:
                 self.connection.execute('BEGIN IMMEDIATE')
                 self.cursor.execute(
@@ -829,6 +908,7 @@ class TranslationCache:
             except sqlite3.DatabaseError:
                 self.connection.rollback()
                 raise
+        self._write(operation)
 
     def delete_paragraphs(self, paragraphs):
         self.delete([paragraph.id for paragraph in paragraphs])

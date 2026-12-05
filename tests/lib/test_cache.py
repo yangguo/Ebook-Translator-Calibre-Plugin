@@ -1,4 +1,5 @@
 import os
+import shutil
 import sqlite3
 import unittest
 from tempfile import TemporaryDirectory
@@ -215,6 +216,67 @@ class TestTranslationCacheRecovery(unittest.TestCase):
             self.assertEqual('你好', reopened.paragraph(1).translation)
         finally:
             reopened.close()
+
+    def test_update_paragraph_recovers_after_cache_directory_deleted(self):
+        cache = TranslationCache('moved-book')
+        try:
+            cache.save([
+                (1, 'paragraph-md5-1', '<p>Hello</p>', 'Hello', False, None,
+                 'chapter.xhtml'),
+                (2, 'paragraph-md5-2', '<p>World</p>', 'World', False, None,
+                 'chapter.xhtml'),
+            ])
+            paragraph_1 = cache.paragraph(1)
+            paragraph_1.translation = '你好'
+            paragraph_1.engine_name = 'Primary'
+            paragraph_1.target_lang = 'Chinese'
+            cache.update_paragraph(paragraph_1)
+
+            shutil.rmtree(self.temp_dir.name)
+
+            paragraph_2 = cache.paragraph(2)
+            paragraph_2.translation = '世界'
+            paragraph_2.engine_name = 'Primary'
+            paragraph_2.target_lang = 'Chinese'
+            cache.update_paragraph(paragraph_2)
+
+            self.assertTrue(os.path.exists(cache.file_path))
+        finally:
+            cache.close()
+
+        reopened = TranslationCache('moved-book')
+        try:
+            self.assertEqual('你好', reopened.paragraph(1).translation)
+            self.assertEqual('世界', reopened.paragraph(2).translation)
+        finally:
+            reopened.close()
+
+    def test_set_info_recovers_after_cache_file_renamed(self):
+        cache = TranslationCache('renamed-book')
+        try:
+            os.rename(cache.file_path, cache.file_path + '.old')
+            cache.set_info('title', 'x')
+            self.assertTrue(os.path.exists(cache.file_path))
+            self.assertEqual('x', cache.get_info('title'))
+        finally:
+            cache.close()
+
+    def test_readonly_error_not_from_move_is_raised(self):
+        cache = TranslationCache('readonly-book')
+        real_connection = cache.connection
+        try:
+            mock_connection = Mock()
+            mock_connection.execute.side_effect = sqlite3.OperationalError(
+                'attempt to write a readonly database')
+            cache.connection = mock_connection
+            with self.assertRaises(sqlite3.OperationalError):
+                cache.update_paragraph(Paragraph(
+                    1, 'md5', '<p>Hello</p>', 'Hello',
+                    translation='你好', engine_name='Primary',
+                    target_lang='Chinese'))
+        finally:
+            cache.connection = real_connection
+            cache.close()
 
 
 class TestTranslationCacheQuality(unittest.TestCase):

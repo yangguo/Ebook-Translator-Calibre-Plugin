@@ -1,3 +1,13 @@
+## v2.6.13
+
+- Recover automatically when the translation cache database file or its
+  directory is deleted or moved while Calibre is running (previously every
+  write failed with "attempt to write a readonly database"). The cache is
+  rebuilt from the open connection and the write is retried.
+- Create missing parent directories recursively for the cache path.
+
+---
+
 ## v2.6.12
 
 - Cap default worker concurrency to 4 when `concurrency_limit` is 0 so
