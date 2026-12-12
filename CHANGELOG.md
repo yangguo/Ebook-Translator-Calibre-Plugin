@@ -1,3 +1,14 @@
+## v2.6.15
+
+- Backport upstream fixes: detect letters in non-Latin metadata scripts
+  (#610), remove the 50ms per-chunk delay in single-paragraph streaming
+  translations (#607), replace the retired default Claude model with
+  `claude-sonnet-4-6` (#624), write translated SRT subtitles as UTF-8
+  (#595), decode Google `gcloud` output with `errors='replace'` (#598),
+  and sort legacy glossary replacement terms longest-first (#627).
+
+---
+
 ## v2.6.14
 
 - Preserve HTTP `Retry-After` headers and safely decode error response

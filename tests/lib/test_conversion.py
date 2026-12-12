@@ -1,10 +1,12 @@
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 from unittest.mock import patch, Mock
 
-from ...lib.conversion import ConversionWorker, convert_item, handle_translation
+from ...lib.conversion import (
+    ConversionWorker, convert_item, convert_srt, handle_translation)
 from ...lib.ebook import Ebook
 from ...lib.exception import TranslationCanceled
 from ...lib.fingerprint import QUALITY_PIPELINE_VERSION
@@ -354,3 +356,35 @@ class TestConversionWorker(unittest.TestCase):
         arguments = self.worker.gui.proceed_question.mock_calls[0].kwargs
         self.assertEqual(True, arguments.get('log_is_file'))
         self.assertIs(self.icon, arguments.get('icon'))
+
+
+class TestConvertSrt(unittest.TestCase):
+    def test_convert_srt_writes_utf8(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_path = Path(tmpdir) / 'out.srt'
+            element = Mock()
+            element.get_translation.return_value = '1\n00:00:01,000 --> 00:00:02,000\n你好，世界'
+            element_handler = Mock()
+            cache = Mock()
+            cache.all_paragraphs.return_value = []
+            translation = Mock()
+            real_open = open
+            observed = []
+
+            def tracking_open(file, mode='r', *args, **kwargs):
+                if file == str(output_path):
+                    observed.append((mode, kwargs.get('encoding')))
+                return real_open(file, mode, *args, **kwargs)
+
+            with patch(module_name + '.get_srt_elements', return_value=[element]), \
+                    patch(module_name + '.import_legacy_cache'), \
+                    patch(module_name + '.handle_translation'), \
+                    patch(module_name + '.open', side_effect=tracking_open, create=True):
+                convert_srt(
+                    '/in.srt', str(output_path), translation, element_handler,
+                    cache, 'debug', 'utf-8', Mock())
+
+            self.assertEqual([('w', 'utf-8')], observed)
+            self.assertEqual(
+                '1\n00:00:01,000 --> 00:00:02,000\n你好，世界'.encode('utf-8'),
+                output_path.read_bytes())

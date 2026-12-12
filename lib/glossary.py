@@ -83,6 +83,9 @@ class Glossary:
         self.terms = terms
         self.glossary = [(item.source, item.target) for item in terms
                          if item.mode == 'exact']
+        # Replace longer terms first so a shorter contained term (e.g. "Harry"
+        # before "Harry Potter") does not break longer matches in replace().
+        self.glossary.sort(key=lambda words: len(words[0]), reverse=True)
 
     def prepare(self, content):
         found = []

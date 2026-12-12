@@ -21,7 +21,7 @@ from ...engines.openai import (
     parse_extra_headers)
 from ...engines.microsoft import AzureChatgptTranslate
 from ...engines.anthropic import ClaudeTranslate
-from ...engines.google import GeminiTranslate
+from ...engines.google import GeminiTranslate, GoogleTranslate
 from ...engines.base import PromptContext
 from ...lib.exception import UnsupportedPromptContext
 from ...lib.exception import TranslationContentFiltered
@@ -1225,6 +1225,9 @@ class TestClaudeTranslate(unittest.TestCase):
         self.assertIsInstance(self.translator, Base)
         self.assertIsInstance(self.translator, GenAI)
 
+    def test_default_model(self):
+        self.assertEqual('claude-sonnet-4-6', self.translator.model)
+
     @patch(module_name + '.anthropic.EbookTranslator')
     @patch(module_name + '.base.request')
     def test_translate(self, mock_request, mock_et):
@@ -1440,6 +1443,22 @@ data: {"type":"message_stop"}
         self.assertEqual((9, 4, 13, False), (
             usage.input_tokens, usage.output_tokens,
             usage.total_tokens, usage.estimated))
+
+
+class TestGoogleTranslate(unittest.TestCase):
+    @patch(module_name + '.google.Popen')
+    def test_run_command_uses_errors_replace(self, mock_popen):
+        process = Mock()
+        process.wait.return_value = 0
+        process.stdout.read.return_value = 'token\n'
+        mock_popen.return_value = process
+
+        translator = GoogleTranslate()
+        result = translator._run_command(['gcloud', 'auth', 'print-access-token'])
+
+        self.assertEqual('token', result)
+        self.assertEqual(
+            'replace', mock_popen.call_args.kwargs.get('errors'))
 
 
 class TestGeminiTranslate(unittest.TestCase):
