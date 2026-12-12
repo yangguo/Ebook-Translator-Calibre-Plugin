@@ -861,6 +861,15 @@ class TestChatgptTranslate(unittest.TestCase):
         with self.assertRaises(UnexpectedResult):
             self.translator.translate('Hello World!')
 
+    def test_get_body_includes_placeholder_rule_when_text_has_placeholder(self):
+        self.translator.merge_enabled = False
+        plain_body = json.loads(self.translator.get_body('Hello'))
+        ph_body = json.loads(
+            self.translator.get_body('{{id_00000}} Hello'))
+
+        self.assertNotIn('{{id_\\d+}}', plain_body['messages'][0]['content'])
+        self.assertIn('{{id_\\d+}}', ph_body['messages'][0]['content'])
+
 
 class TestChatgptBatchTranslate(unittest.TestCase):
     def setUp(self):

@@ -17,6 +17,15 @@ class TestRepairResponse(unittest.TestCase):
             '译文', strip_repair_markers('[[[TRANSLATION]]\n译文'))
         self.assertEqual(
             '译文', strip_repair_markers('译文\n[[[/TRANSLATION]]'))
+        self.assertEqual(
+            '译文', strip_repair_markers('译文\n[[/TRANSLATION]]'))
+        self.assertEqual(
+            '译文', strip_repair_markers('[[TRANSLATION]]\n译文'))
+        self.assertEqual(
+            '{{id_00000}} 译文',
+            strip_repair_markers('[[[{{id_00000}} 译文]]]'))
+        self.assertEqual(
+            '[保留方括号] 译文', strip_repair_markers('[保留方括号] 译文'))
 
     def test_parses_one_complete_sentinel_block_only(self):
         self.assertEqual(
@@ -222,3 +231,28 @@ class TestWarningRepairer(unittest.TestCase):
         self.assertEqual(
             'invalid_response',
             result.details['warning_repair_attempts'][0]['error'])
+
+    def test_repair_records_concise_redacted_error_detail(self):
+        def fail_with_secret(_content, _context):
+            raise RuntimeError(
+                'Authorization: Bearer sk-secret-123\n'
+                'https://example.test?key=abc123\n'
+                'HTTP Error 429: Too Many Requests')
+
+        struct_result = StructuralRepairer(
+            self.validator, RepairPolicy(1)).repair(
+                '{{id_000001}}', 'missing',
+                self.validator.validate_structural('{{id_000001}}', 'missing'),
+                fail_with_secret)
+        warn_result = self.repairer(1).repair(
+            self.source, self.candidate, self.report, fail_with_secret,
+            prompt_source=self.source)
+
+        for entry in (
+                struct_result.details['repair_attempts'][0],
+                warn_result.details['warning_repair_attempts'][0]):
+            self.assertEqual('RuntimeError', entry['error'])
+            self.assertIn('HTTP Error 429: Too Many Requests',
+                          entry['error_detail'])
+            self.assertNotIn('sk-secret-123', entry['error_detail'])
+            self.assertNotIn('abc123', entry['error_detail'])

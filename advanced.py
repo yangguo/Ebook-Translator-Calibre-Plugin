@@ -424,6 +424,7 @@ class AdvancedTranslation(QDialog):
 
         self.progress_step = 0
         self.translate_all = False
+        self._is_retry_run = False
 
         self.editor_worker = EditorWorker()
         self.editor_worker.moveToThread(self.editor_thread)
@@ -450,12 +451,7 @@ class AdvancedTranslation(QDialog):
         layout.addWidget(self.stack)
         layout.addWidget(self.footer)
 
-        def working_status():
-            self.logging_text.clear()
-            self.errors_text.clear()
-            self.token_usage_label.clear()
-            self.token_usage_label.setVisible(False)
-        self.trans_worker.start.connect(working_status)
+        self.trans_worker.start.connect(self._prepare_run_logs)
 
         def show_token_usage(usage):
             approximate = ' (%s)' % _('estimated') \
@@ -502,6 +498,18 @@ class AdvancedTranslation(QDialog):
         self.preparation_thread.start()
         self.preparation_worker.start.emit()
 
+    def _prepare_run_logs(self):
+        self.logging_text.clear()
+        if self._is_retry_run and self.errors_text.toPlainText():
+            self.errors_text.appendPlainText(
+                '\n' + '═' * 38 + '\n' + _('Retrying failed paragraphs...')
+                + '\n' + '═' * 38)
+        else:
+            self.errors_text.clear()
+        self._is_retry_run = False
+        self.token_usage_label.clear()
+        self.token_usage_label.setVisible(False)
+
     def _get_quality_translation(self):
         translator = get_translator(self.current_engine)
         translator.set_source_lang(self.ebook.source_lang)
@@ -517,6 +525,7 @@ class AdvancedTranslation(QDialog):
                     'Failed to translate {} paragraph(s), '
                     'Would you like to retry?')
                 if self.alert.ask(message.format(failures)) == 'yes':
+                    self._is_retry_run = True
                     self.translate_all_paragraphs()
                     return
             else:

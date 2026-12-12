@@ -1,3 +1,24 @@
+## v2.6.14
+
+- Preserve HTTP `Retry-After` headers and safely decode error response
+  bodies on failed requests; extend shared cross-worker cooldown backoff to
+  transient 5xx gateway errors, timeouts, and disconnects across both
+  primary translations and repairs, apply cooldown waits on all retry
+  attempts, and stagger concurrent wakeups with jitter.
+- Record concise, secret-redacted `error_detail` diagnostics on failed
+  repair attempts, strip `[[TRANSLATION]]`/`[[/TRANSLATION]]` and bare
+  `[[[...]]]` wrapper markers from repair responses, and preserve prior
+  error logs during automatic failure retries in Advanced Mode.
+- Instruct OpenAI-compatible engines to preserve `{{id_...}}` placeholders
+  whenever present in input text, even when paragraph merging is disabled.
+- Reduce `number_mismatch` false positives in quality validation (SI unit
+  suffixes like `150kW`, year-to-percentage ranges like `in 2021 to 23%`,
+  abbreviated/comma/prepositional month dates, expanded `m` million count
+  suffixes and CJK classifiers, pre-1800 decades, English word percentages,
+  compound word numbers, and singular currency units).
+
+---
+
 ## v2.6.13
 
 - Recover automatically when the translation cache database file or its

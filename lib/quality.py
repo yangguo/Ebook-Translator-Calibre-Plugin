@@ -34,15 +34,15 @@ _ENGLISH_MONTH_PATTERN = re.compile(
     r')\.?(?![A-Za-z])', re.IGNORECASE)
 _CJK_MONTH_PATTERN = re.compile(r'(?<![0-9])(\d{1,2})\s*月')
 _ENGLISH_SCALE_SUFFIX_PATTERN = re.compile(
-    r'\s*(trillion|billion|million|thousand|trn|tn|bn|b|m|k)'
-    r'(?![a-z])')
+    r'\s*(?:(trillion|billion|million|thousand|trn|tn|bn)(?![a-z])|'
+    r'(b|m|k)(?![a-z]|(?:Wh?|V|Ah?|Hz|Pa|J|N|B|bps|K|L)(?![A-Za-z])))')
 _CJK_SCALE_SUFFIX_PATTERN = re.compile(r'\s*(?:多|余|来)?(万亿|亿|万)')
 _SHARED_SUFFIX_RANGE_PATTERN = re.compile(
     r'^\s*(?:[-‐‑–—]|to|through|至|到)\s*'
     r'(?:[$£€¥]\s*)?'
     r'[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*'
-    r'(%|trillion|billion|million|thousand|trn|tn|bn|b|m|k|万亿|亿|万)'
-    r'(?![a-z])')
+    r'(?:(%|trillion|billion|million|thousand|trn|tn|bn|万亿|亿|万)(?![a-z])|'
+    r'(b|m|k)(?![a-z]|(?:Wh?|V|Ah?|Hz|Pa|J|N|B|bps|K|L)(?![A-Za-z])))')
 _ENGLISH_SCALE_MULTIPLIERS = {
     'k': Decimal('1000'),
     'thousand': Decimal('1000'),
@@ -80,11 +80,20 @@ _MILLION_M_PREFIX_PATTERN = re.compile(
     r'(?:says|and)\s+another\s*|net\s+immigration\s+exceeded\s*)$',
     re.IGNORECASE)
 _MILLION_M_SUFFIX_PATTERN = re.compile(
-    r'^\s*(?:-strong\b|(?:distinct\s+)?(?:items?|customers?|followers?|'
+    r'^\s*(?:(?:-strong\b|(?:distinct\s+)?(?:items?|customers?|followers?|'
     r'subscribers?|users?|people|residents?|workers?|employees?|migrants?|'
     r'immigrants?|cases?|jobs?|books?|tonnes?|tons?|barrels?|dollars?|'
-    r'pounds?|euros?|yuan|won|(?:training\s+)?hours?|views?)\b|'
-    r'fewer\s+\d)', re.IGNORECASE)
+    r'pounds?|euros?|yuan|won|reais|reals?|pesos?|yen|rupees?|'
+    r'(?:training\s+)?hours?|views?|b/d|visits?|'
+    r'(?:foreign\s+)?visitors?|(?:new\s+)?hires?|(?:job\s+)?adverts?|'
+    r'ads?|homes?|houses?|households?|votes?|voters?|members?|copies|'
+    r'tickets?|passengers?|trips?|rides?|flights?|vehicles?|cars?|'
+    r'devices?|phones?|downloads?|streams?|documents?|files?|firms?|'
+    r'compan(?:y|ies)|business(?:es)?)\b|'
+    r'(?:a|per)\s+(?:day|year|month|week)\b|'
+    r'fewer\s+\d)|'
+    r'(?:册|辆|人|名|个|份|次|美元|英镑|欧元|台|架|部|件|张|条|套|家|所|户))',
+    re.IGNORECASE)
 _ZLIBRARY_SOURCE_PATTERN = re.compile(
     r'^\s*This article was downloaded by zlibrary from\s+'
     r'(https?://\S+)\s*$', re.IGNORECASE)
@@ -94,7 +103,24 @@ _ZLIBRARY_TRANSLATION_PREFIX_PATTERN = re.compile(
     r'zlibrary\s*(?:从|自)\s*$', re.IGNORECASE)
 _CJK_IDEOGRAPH_PATTERN = re.compile(r'[\u3400-\u4dbf\u4e00-\u9fff]')
 _ASCII_LETTER_PATTERN = re.compile(r'[A-Za-z]')
-_ENGLISH_DECADE_PATTERN = re.compile(r'\b((?:18|19|20)(\d{2}))s\b')
+_ENGLISH_DECADE_PATTERN = re.compile(r'\b((?:1[0-9]|20)(\d{2}))s\b')
+_ENGLISH_WORD_0_TO_99 = (
+    r'(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)'
+    r'(?:[-\s](?:one|two|three|four|five|six|seven|eight|nine))?|'
+    r'zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|'
+    r'twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen)')
+_ENGLISH_COMPOUND_HUNDRED_PATTERN = re.compile(
+    r'\b(a|an|one|two|three|four|five|six|seven|eight|nine|'
+    r'ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|'
+    r'eighteen|nineteen)\s+hundred'
+    r'(?:\s+(?:and\s+)?(' + _ENGLISH_WORD_0_TO_99 + r'))?'
+    r'(?:\s+(thousand|million|billion))?\b', re.IGNORECASE)
+_ENGLISH_WORD_SCALE_PATTERN = re.compile(
+    r'(?<!\bhalf\s)\b(a|an|' + _ENGLISH_WORD_0_TO_99 + r')\s+'
+    r'(thousand|million|billion)\b', re.IGNORECASE)
+_ENGLISH_WORD_PERCENT_PATTERN = re.compile(
+    r'\b(' + _ENGLISH_WORD_0_TO_99 + r')\s*(?:per\s*cent|percent)\b',
+    re.IGNORECASE)
 _ENGLISH_NUMBER_WORD_PATTERN = re.compile(
     r'\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)'
     r'(?:[-\s](one|two|three|four|five|six|seven|eight|nine))?\b|'
@@ -127,13 +153,22 @@ _CJK_SMALL_UNITS = {'十': 10, '百': 100, '千': 1000}
 _CJK_LARGE_UNITS = {'万': 10000, '亿': 100000000}
 _MONTH_DATE_SUFFIX_PATTERN = re.compile(
     r"^(?:\s+\d{1,2}(?:st|nd|rd|th)\b|"
-    r"\s+\d{1,2}(?=\s*(?:,|\d{4}\b))|\s+\d{4}\b|[’']s\b)",
+    r"\s+\d{1,2}(?=\s*(?:,|\d{4}\b|[-‐‑–—]\s*\d{1,2}\b|[.)\];:!?]))|"
+    r"(?:\s*,\s*|\s+)(?:18|19|20)\d{2}\b|"
+    r"\s+\d{4}\b|[’']s\b)",
     re.IGNORECASE)
 _MONTH_CONTEXT_PATTERN = re.compile(
     r'\b(?:in|on|during|throughout|since|until|this|last|next|'
     r'early|late)'
     r'\s*$|\bmid-$|\bmonths?\s+to\s*$|'
     r'\b(?:the\s+)?(?:start|end|beginning|middle)\s+of\s*$',
+    re.IGNORECASE)
+_UNAMBIGUOUS_MONTH_NAMES = frozenset({
+    'january', 'february', 'september', 'october', 'november', 'december',
+    'jan', 'feb', 'sept', 'sep', 'oct', 'nov', 'dec',
+})
+_UNAMBIGUOUS_MONTH_PREFIX_PATTERN = re.compile(
+    r'\b(?:from|by|before|after|through|around|about|of)\s*$',
     re.IGNORECASE)
 _MONTH_EVENT_SUFFIX_PATTERN = re.compile(
     r'^\s+(?:test|meeting|election|report|figures|data|issue|edition|'
@@ -335,7 +370,8 @@ class TranslationQualityValidator:
                 multiplier = _CJK_SCALE_MULTIPLIERS[cjk_scale.group(1)]
                 has_scale = True
             elif english_scale is not None:
-                scale = english_scale.group(1).casefold()
+                scale = (english_scale.group(1)
+                         or english_scale.group(2)).casefold()
                 has_scale = True
                 is_metric_m = scale == 'm' and not self._m_is_million(
                     text, match, suffix[english_scale.end():])
@@ -344,17 +380,27 @@ class TranslationQualityValidator:
             else:
                 shared_scale = _SHARED_SUFFIX_RANGE_PATTERN.match(suffix)
                 if shared_scale is not None:
-                    scale = shared_scale.group(1).casefold()
-                    has_scale = True
-                    if scale == '%':
-                        force_percent = True
-                    elif scale in _CJK_SCALE_MULTIPLIERS:
-                        multiplier = _CJK_SCALE_MULTIPLIERS[scale]
-                    else:
-                        is_metric_m = scale == 'm' and not self._m_is_million(
-                            text, match, suffix[shared_scale.end():])
-                        if not is_metric_m:
-                            multiplier = _ENGLISH_SCALE_MULTIPLIERS[scale]
+                    scale = (shared_scale.group(1)
+                             or shared_scale.group(2)).casefold()
+                    is_year_in_phrase = (
+                        scale == '%'
+                        and re.fullmatch(
+                            r'(?:18|19|20)\d{2}', match.group()) is not None
+                        and re.search(
+                            r'\b(?:in|since|by|until)\s+$',
+                            text[:match.start()], re.IGNORECASE) is not None)
+                    if not is_year_in_phrase:
+                        has_scale = True
+                        if scale == '%':
+                            force_percent = True
+                        elif scale in _CJK_SCALE_MULTIPLIERS:
+                            multiplier = _CJK_SCALE_MULTIPLIERS[scale]
+                        else:
+                            is_metric_m = scale == 'm' and not \
+                                self._m_is_million(
+                                    text, match, suffix[shared_scale.end():])
+                            if not is_metric_m:
+                                multiplier = _ENGLISH_SCALE_MULTIPLIERS[scale]
             value = match.group()
             if force_percent and not value.endswith('%'):
                 value += '%'
@@ -393,10 +439,13 @@ class TranslationQualityValidator:
         for match in list(_ENGLISH_DECADE_PATTERN.finditer(source)):
             year = match.group(1)
             decade = str(int(match.group(2)))
+            century = str(int(year[:2]) + 1)
             if year.startswith('20') and decade == '0':
                 target_pattern = re.compile(r'2000\s*年代')
+            elif decade == '0':
+                target_pattern = re.compile(
+                    r'(?:' + century + r'\s*世纪(?:\s*0\s*年代)?)')
             else:
-                century = str(int(year[:2]) + 1)
                 target_pattern = re.compile(
                     r'(?:(?:' + century + r')\s*世纪|上世纪)?\s*' +
                     re.escape(decade) + r'\s*年代')
@@ -457,6 +506,17 @@ class TranslationQualityValidator:
                         translation[exponent.end():]
         return source, translation
 
+    def _parse_english_word_value(self, phrase):
+        parts = re.split(r'[-\s]+', phrase.strip().casefold())
+        if parts in (['a'], ['an']):
+            return 1
+        total = 0
+        for part in parts:
+            if part not in _ENGLISH_NUMBER_WORDS:
+                return None
+            total += _ENGLISH_NUMBER_WORDS[part]
+        return total
+
     def _english_number_candidates(self, text):
         candidates = Counter()
         for match in _ENGLISH_NUMBER_WORD_PATTERN.finditer(text):
@@ -467,6 +527,30 @@ class TranslationQualityValidator:
             else:
                 value = _ENGLISH_NUMBER_WORDS[match.group(3).casefold()]
             candidates[str(value)] += 1
+        for match in _ENGLISH_WORD_PERCENT_PATTERN.finditer(text):
+            value = self._parse_english_word_value(match.group(1))
+            if value is not None:
+                candidates[f'{value}%'] += 1
+        for match in _ENGLISH_COMPOUND_HUNDRED_PATTERN.finditer(text):
+            lead = self._parse_english_word_value(match.group(1))
+            if lead is None:
+                continue
+            value = lead * 100
+            if match.group(2):
+                tail = self._parse_english_word_value(match.group(2))
+                if tail is None:
+                    continue
+                value += tail
+            if match.group(3):
+                value *= int(_ENGLISH_SCALE_MULTIPLIERS[
+                    match.group(3).casefold()])
+            candidates[str(value)] += 1
+        for match in _ENGLISH_WORD_SCALE_PATTERN.finditer(text):
+            lead = self._parse_english_word_value(match.group(1))
+            if lead is None:
+                continue
+            scale = int(_ENGLISH_SCALE_MULTIPLIERS[match.group(2).casefold()])
+            candidates[str(lead * scale)] += 1
         for match in re.finditer(
                 r'\b(one|two|three|four|five|six|seven|eight|nine|ten)'
                 r'\s+decades?\b', text, re.IGNORECASE):
@@ -476,6 +560,9 @@ class TranslationQualityValidator:
             candidates['500000'] += 1
         candidates['1'] += len(re.findall(
             r'\ban?\s+(?:giga|mega|kilo)?(?:watt|byte|metre|meter)-',
+            text, re.IGNORECASE))
+        candidates['1'] += len(re.findall(
+            r'\b(?:a|an|every|each)\s+(?:dollar|euro|pound|yuan|real)\b',
             text, re.IGNORECASE))
         return candidates
 
@@ -628,6 +715,9 @@ class TranslationQualityValidator:
     def _is_unambiguous_month(self, match, text):
         return _MONTH_DATE_SUFFIX_PATTERN.match(text[match.end():]) is not None \
             or _MONTH_CONTEXT_PATTERN.search(text[:match.start()]) is not None \
+            or (match.group(1).casefold() in _UNAMBIGUOUS_MONTH_NAMES
+                and _UNAMBIGUOUS_MONTH_PREFIX_PATTERN.search(
+                    text[:match.start()]) is not None) \
             or (_MONTH_EVENT_SUFFIX_PATTERN.match(
                     text[match.end():]) is not None and re.search(
                         r'\bthe\s*$', text[:match.start()],

@@ -1,4 +1,5 @@
 import io
+import re
 import json
 import uuid
 from typing import Any
@@ -115,14 +116,16 @@ class ChatgptTranslate(GenAI):
             proxy_uri=self.proxy_uri)
         return [item['id'] for item in json.loads(response).get('data')]
 
-    def get_prompt(self, context=None):
+    def get_prompt(self, context=None, text=None):
         prompt = self.prompt.replace('<tlang>', self.target_lang)
         if self._is_auto_lang():
             prompt = prompt.replace('<slang>', 'detected language')
         else:
             prompt = prompt.replace('<slang>', self.source_lang)
         # Recommend setting temperature to 0.5 for retaining the placeholder.
-        if self.merge_enabled:
+        has_placeholder = isinstance(text, str) and bool(
+            re.search(r'\{\{\s*id\s*_\s*\d+\s*\}\}', text))
+        if self.merge_enabled or has_placeholder:
             prompt += (' Ensure that placeholders matching the pattern '
                        '{{id_\\d+}} in the content are retained.')
         return context.apply(prompt) if context is not None else prompt
@@ -140,7 +143,7 @@ class ChatgptTranslate(GenAI):
         body: dict[str, Any] = {
             'model': self.model,
             'messages': [
-                {'role': 'system', 'content': self.get_prompt(context)},
+                {'role': 'system', 'content': self.get_prompt(context, text)},
                 {'role': 'user', 'content': text}
             ],
         }

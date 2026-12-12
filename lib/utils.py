@@ -195,7 +195,24 @@ def request(
             return response
         return response.read().decode('utf-8').strip()
     except HTTPError as e:
-        raise Exception(traceback_error() + '\n\n' + e.read().decode('utf-8'))
+        headers = getattr(e, 'headers', None) or getattr(e, 'hdrs', None)
+        retry_after = None
+        if headers is not None:
+            getter = getattr(headers, 'get', None)
+            if callable(getter):
+                value = getter('Retry-After')
+                if value is not None and str(value).strip():
+                    retry_after = str(value).strip()
+        try:
+            body = e.read().decode('utf-8', errors='replace')
+        except Exception:
+            body = ''
+        parts = [traceback_error()]
+        if retry_after:
+            parts.append(f'Retry-After: {retry_after}')
+        if body:
+            parts.append(body)
+        raise Exception('\n\n'.join(parts))
 
 
 socks_lock = threading.Lock()

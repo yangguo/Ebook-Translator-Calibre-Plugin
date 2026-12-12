@@ -435,3 +435,51 @@ class TestTranslationQualityValidator(unittest.TestCase):
         self.assertEqual(['empty_output'], flags)
         self.assertIn('empty_output', details)
         self.assertEqual('needs_review', state)
+
+    def test_new_semantic_cases_reduce_false_number_warnings(self):
+        equivalent_cases = (
+            ('Deliver a peak 150kW.', '提供150千瓦的峰值功率。'),
+            ('Its share fell from 43% in 2021 to 23% last year.',
+             '其份额从2021年的43%降至去年的23%。'),
+            ('Polonsky Center; through Dec. 13.',
+             '波隆斯基中心；至12月13日。'),
+            ('Performances run (Dec. 15-20.)', '演出时间（12月15日至20日。）'),
+            ('Four opened between June, 2020, and November, 2021.',
+             '四家在2020年6月至2021年11月间开业。'),
+            ('Prices will rise from January.', '价格将从1月起上涨。'),
+            ('Capacity is 5m b/d.', '产能为每日500万桶。'),
+            ('It received 178m visits in October.', '10月获得1.78亿次访问。'),
+            ('China welcomed 35m foreign visitors.', '中国接待了3500万外国游客。'),
+            ('It has sold 150m copies.', '已售出150m册。'),
+            ('Producing around 3m vehicles.', '产量约为3m辆。'),
+            ('A record 9.4m firms had debts.', '有创纪录的9.4m家企业存在债务。'),
+            ('It took thirty-eight per cent of spending.', '占支出的38%。'),
+            ('It secured a hundred and seventy-six convictions and almost '
+             'twenty-three million dollars.',
+             '它获得了176项定罪，并追回了近2300万美元。'),
+            ('About seven hundred thousand people joined.', '约70万人加入。'),
+            ('In the 1540s Henry VIII replaced silver.',
+             '16世纪40年代，亨利八世替换了银。'),
+            ('In the 1300s Queen Isabella punished him.',
+             '14世纪，伊莎贝拉王后惩罚了他。'),
+        )
+        for source, translation in equivalent_cases:
+            with self.subTest(source=source):
+                report = self.validator.validate_final(source, translation)
+                self.assertNotIn(
+                    'number_mismatch',
+                    [item.code for item in report.warnings])
+
+        mismatch_cases = (
+            ('Deliver a peak 150kW.', '提供1500千瓦的峰值功率。'),
+            ('It took thirty-eight per cent of spending.', '占支出的39%。'),
+            ('It secured a hundred and seventy-six convictions.',
+             '它获得了177项定罪。'),
+            ('Polonsky Center; through Dec. 13.', '波隆斯基中心；至12月14日。'),
+        )
+        for source, translation in mismatch_cases:
+            with self.subTest(mismatch_source=source):
+                report = self.validator.validate_final(source, translation)
+                self.assertIn(
+                    'number_mismatch',
+                    [item.code for item in report.warnings])

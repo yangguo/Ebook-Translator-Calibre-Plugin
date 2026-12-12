@@ -7,10 +7,19 @@ from ..engines.base import PromptContext
 _REPAIR_RESPONSE = re.compile(
     r'\A\[\[\[TRANSLATION\]\]\]\n?(.*?)\n?\[\[\[/TRANSLATION\]\]\]\Z',
     re.DOTALL)
-_REPAIR_OPENING = re.compile(r'\A\[\[\[TRANSLATION\]{2,3}')
-_REPAIR_CLOSING = re.compile(r'\[\[\[/TRANSLATION\]{2,3}\s*\Z')
+_REPAIR_OPENING = re.compile(r'\A\[{2,3}TRANSLATION\]{2,3}')
+_REPAIR_CLOSING = re.compile(r'\[{2,3}/TRANSLATION\]{2,3}\s*\Z')
 _REPAIR_MARKER_LINE = re.compile(
-    r'^\s*\[\[\[/?TRANSLATION\]{2,3}\s*$', re.MULTILINE)
+    r'^\s*\[{2,3}/?TRANSLATION\]{2,3}\s*$', re.MULTILINE)
+_BARE_REPAIR_WRAPPER = re.compile(r'\A\[\[\[\s*(.*?)\s*\]\]\]\Z', re.DOTALL)
+_BEARER_SECRET_PATTERN = re.compile(r'(Bearer\s+)\S+', re.IGNORECASE)
+_QUERY_KEY_SECRET_PATTERN = re.compile(
+    r'([?&](?:api_?key|key|token)=)[^&\s]+', re.IGNORECASE)
+_SPECIFIC_ERROR_PATTERN = re.compile(
+    r'(?:HTTP\s+Error\s+\d{3}[^\n]*|Retry-After:\s*\S+|'
+    r'(?:timed out|RemoteDisconnected|ConnectionResetError|IncompleteRead|'
+    r'No content found in response)[^\n]*)',
+    re.IGNORECASE)
 
 
 def parse_repair_response(response):
@@ -41,7 +50,30 @@ def strip_repair_markers(response):
         if match is None:
             break
         translation = translation[:match.start()].rstrip()
-    return _REPAIR_MARKER_LINE.sub('', translation).strip()
+    cleaned = _REPAIR_MARKER_LINE.sub('', translation).strip()
+    bare = _BARE_REPAIR_WRAPPER.match(cleaned)
+    if bare is not None and '[[[' not in bare.group(1) \
+            and ']]]' not in bare.group(1):
+        cleaned = bare.group(1).strip()
+    return cleaned
+
+
+def _summarize_repair_error(error):
+    text = str(error or '').strip()
+    if not text:
+        return ''
+    text = _BEARER_SECRET_PATTERN.sub(r'\1***', text)
+    text = _QUERY_KEY_SECRET_PATTERN.sub(r'\1***', text)
+    match = _SPECIFIC_ERROR_PATTERN.search(text)
+    if match is not None:
+        detail = match.group(0).strip()
+    else:
+        lines = [
+            line.strip() for line in text.splitlines()
+            if line.strip() and not line.lstrip().startswith('File ')
+            and line.strip() != 'Traceback (most recent call last):']
+        detail = lines[-1] if lines else text
+    return detail[:120]
 
 
 @dataclass(frozen=True)
@@ -93,11 +125,15 @@ class StructuralRepairer:
             try:
                 response = translate(self._content(source, current), context)
             except Exception as error:
-                details['repair_attempts'].append({
+                entry = {
                     'attempt': attempt + 1,
                     'findings': [item.code for item in report.blocking],
                     'error': type(error).__name__,
-                })
+                }
+                detail = _summarize_repair_error(error)
+                if detail:
+                    entry['error_detail'] = detail
+                details['repair_attempts'].append(entry)
                 continue
             repaired = parse_repair_response(response)
             if repaired is None and isinstance(response, str):
@@ -172,7 +208,9 @@ class WarningRepairer:
                 response = translate(
                     _repair_content(prompt_source, candidate), context)
             except Exception as error:
-                self._record(details, attempt, targets, type(error).__name__)
+                self._record(
+                    details, attempt, targets, type(error).__name__,
+                    _summarize_repair_error(error))
                 continue
             repaired = parse_repair_response(response)
             if repaired is None and isinstance(response, str):
@@ -196,13 +234,15 @@ class WarningRepairer:
                     repaired.strip(), repaired_report, details, True)
         return RepairResult(candidate, report, details, False)
 
-    def _record(self, details, attempt, findings, error):
+    def _record(self, details, attempt, findings, error, error_detail=None):
         entry = {
             'attempt': attempt + 1,
             'findings': sorted(findings),
         }
         if error is not None:
             entry['error'] = error
+        if error_detail:
+            entry['error_detail'] = error_detail
         details['warning_repair_attempts'].append(entry)
 
     def _instruction(self, targets):

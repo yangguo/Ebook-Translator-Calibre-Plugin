@@ -1,9 +1,10 @@
 import os
 import socket
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 from types import GeneratorType
 
+from mechanize import HTTPError  # type: ignore
 from lxml import etree  # type: ignore
 
 from ...vendor.cssselect import SelectorError
@@ -215,3 +216,22 @@ class TestUtils(unittest.TestCase):
             'https://example.com/api', 'test data',
             headers={'User-Agent': 'Test/Agent'}, timeout=30, method='POST')
         browser.open.assert_called_once_with(mock_request())
+
+    @patch(module_name + '.ssl')
+    @patch(module_name + '.Request')
+    @patch(module_name + '.Browser')
+    def test_request_http_error_preserves_retry_after_and_decodes_safely(
+            self, mock_browser, mock_request, mock_ssl):
+        browser = mock_browser()
+        http_error = HTTPError(
+            'https://example.com/api', 429, 'Too Many Requests',
+            {'Retry-After': '15'}, None)
+        http_error.read = Mock(return_value=b'\xffrate limited')
+        browser.open.side_effect = http_error
+
+        with self.assertRaises(Exception) as cm:
+            request('https://example.com/api')
+
+        message = str(cm.exception)
+        self.assertIn('Retry-After: 15', message)
+        self.assertIn('\ufffdrate limited', message)

@@ -73,3 +73,24 @@ class TestAdvancedRetryBehavior(unittest.TestCase):
         dialog.translate_all_paragraphs.assert_called_once_with()
         dialog.trans_worker.set_canceled.assert_not_called()
         self.assertTrue(dialog.translate_all)
+
+    def test_prepare_run_logs_preserves_errors_only_on_retry_run(self):
+        errors_text = Mock()
+        errors_text.toPlainText.return_value = 'HTTP 429'
+        dialog = SimpleNamespace(
+            _is_retry_run=True,
+            logging_text=Mock(),
+            errors_text=errors_text,
+            token_usage_label=Mock(),
+        )
+
+        AdvancedTranslation._prepare_run_logs(dialog)
+
+        dialog.logging_text.clear.assert_called_once_with()
+        errors_text.clear.assert_not_called()
+        errors_text.appendPlainText.assert_called_once()
+        self.assertFalse(dialog._is_retry_run)
+
+        AdvancedTranslation._prepare_run_logs(dialog)
+
+        errors_text.clear.assert_called_once_with()

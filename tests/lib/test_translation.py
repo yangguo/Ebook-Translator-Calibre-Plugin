@@ -1149,6 +1149,74 @@ class TestTranslation(unittest.TestCase):
         self.assertTrue(paragraph.quality_details['repaired'])
         self.assertGreaterEqual(mock_time.sleep.call_count, 1)
 
+    @patch(f'{module_name}._monotonic')
+    @patch(f'{module_name}.time')
+    def test_translate_text_respects_shared_cooldown_on_retry_and_5xx(
+            self, mock_time, mock_monotonic):
+        now = [100.0]
+        mock_monotonic.side_effect = lambda: now[0]
+
+        def fake_sleep(seconds):
+            now[0] += seconds
+
+        mock_time.sleep.side_effect = fake_sleep
+
+        self.translator.request_attempt = 2
+        self.translator.max_error_count = 10
+        self.translator.match_error.return_value = False
+        calls = 0
+
+        def side_effect(_text):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise Exception('HTTP Error 502: Bad Gateway')
+            if calls == 2:
+                # Peer worker triggers a longer cooldown while we are retrying.
+                self.translation._record_rate_limit(12)
+                raise Exception('timed out')
+            return 'ok'
+
+        self.translator.translate.side_effect = side_effect
+
+        result = self.translation.translate_text(0, 'text')
+
+        self.assertEqual('ok', result)
+        self.assertGreaterEqual(now[0], 117.0)
+
+    @patch(f'{module_name}._monotonic')
+    @patch(f'{module_name}.time')
+    def test_repair_translator_cools_down_on_5xx_and_timeout(
+            self, mock_time, mock_monotonic):
+        now = [100.0]
+        mock_monotonic.side_effect = lambda: now[0]
+
+        def fake_sleep(seconds):
+            now[0] += seconds
+
+        mock_time.sleep.side_effect = fake_sleep
+
+        engine = Mock(free=True, supports_prompt_context=True)
+        engine.merge_enabled = False
+        engine.placeholder = Base.placeholder
+        engine.name = 'Context Engine'
+        engine.get_target_lang.return_value = 'zh'
+        engine.translate.return_value = '有 30 人。'
+        engine.translate_with_context.side_effect = [
+            Exception('HTTP Error 503: Service Unavailable'),
+            '[[[TRANSLATION]]]\n有 25 人。\n[[[/TRANSLATION]]]',
+        ]
+        glossary = Glossary(Base.placeholder)
+        paragraph = Paragraph(
+            'id', 'hash', '', 'There are 25 people.', translation='')
+        translation = Translation(engine, glossary)
+
+        translation.translate_paragraph(paragraph)
+
+        self.assertEqual('有 25 人。', paragraph.translation)
+        self.assertTrue(paragraph.quality_details['repaired'])
+        self.assertGreaterEqual(now[0], 105.0)
+
     def test_translate_cancel_due_to_fatal_error(self):
         pass
 

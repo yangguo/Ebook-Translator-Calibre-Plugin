@@ -2,6 +2,7 @@ import re
 import time
 import json
 import threading
+from random import uniform as _uniform
 from time import monotonic as _monotonic
 from types import GeneratorType
 
@@ -36,6 +37,13 @@ _RETRY_AFTER_TEXT_PATTERN = re.compile(
 _RATE_LIMIT_TERMS = (
     'too many requests', 'rate_limit', 'rate limit', 'resource_exhausted',
     'retry-after', 'overloaded')
+_TRANSIENT_GATEWAY_PATTERN = re.compile(
+    r'(?<![A-Za-z0-9])(?:500|502|503|504|520|522|524|529)(?![A-Za-z0-9])')
+_TRANSIENT_NETWORK_TERMS = (
+    'timed out', 'timeout', 'remotedisconnected', 'connectionreseterror',
+    'connection reset', 'bad gateway', 'service unavailable',
+    'gateway timeout', 'broken pipe', 'eof occurred in violation of protocol',
+    'incomplete read', 'incompleteread')
 
 
 def _is_rate_limit_error(message):
@@ -46,6 +54,16 @@ def _is_rate_limit_error(message):
         return False
     return _RATE_LIMIT_429_PATTERN.search(message) is not None or any(
         term in lowered for term in _RATE_LIMIT_TERMS)
+
+
+def _is_transient_overload_error(message):
+    if not isinstance(message, str) or not message:
+        return False
+    if _is_rate_limit_error(message):
+        return True
+    lowered = message.casefold()
+    return _TRANSIENT_GATEWAY_PATTERN.search(message) is not None or any(
+        term in lowered for term in _TRANSIENT_NETWORK_TERMS)
 
 
 def _parse_retry_after(message):
@@ -213,14 +231,20 @@ class Translation:
                 self._rate_limit_until, _monotonic() + max(0.0, float(delay)))
 
     def _wait_for_rate_limit(self):
+        waited = False
         while True:
             if self.cancel_request() or self.token_usage['reached']:
                 raise TranslationCanceled(_('Translation canceled.'))
             with self._abort_lock:
                 remaining = self._rate_limit_until - _monotonic()
             if remaining <= 0:
-                return
+                break
+            waited = True
             time.sleep(min(remaining, 1.0))
+        if waited and self._active_concurrency > 1:
+            if self.cancel_request() or self.token_usage['reached']:
+                raise TranslationCanceled(_('Translation canceled.'))
+            time.sleep(_uniform(0.2, 1.2))
 
     def _is_refusal(self, translation):
         if not isinstance(translation, str):
@@ -337,8 +361,7 @@ class Translation:
         if self.cancel_request() or self.need_stop() \
                 or self.token_usage['reached']:
             raise TranslationCanceled(_('Translation canceled.'))
-        if retry == 0:
-            self._wait_for_rate_limit()
+        self._wait_for_rate_limit()
         try:
             translation, translator = self._translate_once(text, context)
             with self._abort_lock:
@@ -373,6 +396,8 @@ class Translation:
                 raise TranslationCanceled(_('Translation canceled.'))
             if _is_rate_limit_error(error_text):
                 self._record_rate_limit(interval)
+            elif _is_transient_overload_error(error_text):
+                self._record_rate_limit(min(interval, 5.0))
             time.sleep(interval)
             return self._translate_text(row, text, retry, interval, context)
 
@@ -546,6 +571,9 @@ class Translation:
                 error_text = str(error)
                 if _is_rate_limit_error(error_text):
                     delay = _parse_retry_after(error_text) or 10.0
+                    self._record_rate_limit(delay)
+                elif _is_transient_overload_error(error_text):
+                    delay = _parse_retry_after(error_text) or 5.0
                     self._record_rate_limit(delay)
                 raise
         return translate
